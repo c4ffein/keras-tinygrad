@@ -9,7 +9,7 @@ import numpy as np
 from tinygrad import Tensor
 from tinygrad import dtypes as _tg_dtypes
 
-from keras.src.backend import standardize_dtype
+from keras.src.backend.common import standardize_dtype
 from keras.src.backend.common.dtypes import result_type
 from keras_tinygrad.src.ops.core import MissingOpError
 from keras_tinygrad.src.ops.core import convert_to_tensor
@@ -17,6 +17,7 @@ from keras_tinygrad.src.ops.core import to_keras_dtype
 from keras_tinygrad.src.ops.core import to_tinygrad_dtype
 from keras_tinygrad.src.ops.numpy import _dtype_of
 from keras_tinygrad.src.ops.numpy import _float
+from keras_tinygrad.src.ops.numpy import _nan_mask
 from keras.src.utils.module_utils import scipy
 
 
@@ -106,13 +107,47 @@ def logsumexp(x, axis=None, keepdims=False):
     return out
 
 
-def top_k(x, k, sorted=True):
+def _descending_order_key(x):
+    """An integer key whose order is numpy's sort order of float `x`.
+
+    A sign-magnitude float read as a two's-complement integer orders the
+    non-negative half already; flipping the low bits of the negative half
+    orders that one too. Two fix-ups make it numpy's order: every NaN,
+    whatever its sign and payload, is the largest key (numpy sorts NaN
+    last, so `top_k` ranks it highest), and -0.0 ties with 0.0.
+    """
+    if x.dtype == _tg_dtypes.float64:
+        int_dtype, low_bits = _tg_dtypes.int64, 0x7FFFFFFFFFFFFFFF
+    else:
+        # 16-bit floats widen to float32 exactly.
+        if x.dtype != _tg_dtypes.float32:
+            x = x.cast(_tg_dtypes.float32)
+        int_dtype, low_bits = _tg_dtypes.int32, 0x7FFFFFFF
+    bits = x.bitcast(int_dtype)
+    key = (bits < 0).where(bits ^ low_bits, bits)
+    key = (x == 0).where(0, key)
+    return _nan_mask(x).where(low_bits, key)
+
+
+def top_k(x, k, sorted=True, is_stable=True):
     x = convert_to_tensor(x)
     # numpy-backend semantics: k is clipped to the last-axis size instead of
     # erroring. tinygrad only produces sorted output, which is also a valid
-    # answer for sorted=False (any order is acceptable then).
-    values, indices = x.topk(min(int(k), x.shape[-1]))
-    return values, indices
+    # answer for sorted=False (any order is acceptable then), and its sort
+    # keeps equal elements in index order, which is what `is_stable=True`
+    # (keras >= 3.16) asks for and a valid answer for `is_stable=False`.
+    k = min(int(k), x.shape[-1])
+    if not _tg_dtypes.is_float(x.dtype):
+        values, indices = x.topk(k)
+        return values, indices
+    # Floats sort by an integer key, not by value: tinygrad's sort is a
+    # network of maximum/minimum, which lose a NaN, and numpy ranks NaN
+    # highest (keras 3.16's test_top_k). The values are gathered back from
+    # `x`, so they are bit-for-bit the inputs and the gradient is the
+    # gather's.
+    _, indices = _descending_order_key(x).sort(-1, descending=True)
+    indices = indices[..., :k]
+    return x.gather(-1, indices), indices
 
 
 def in_top_k(targets, predictions, k):
@@ -120,10 +155,11 @@ def in_top_k(targets, predictions, k):
     predictions = convert_to_tensor(predictions)
     topk_values = top_k(predictions, k)[0]
     targets_values = predictions.gather(-1, targets.unsqueeze(-1))
-    # tinygrad comparisons are not IEEE for nan (nan >= x is True), so a nan
-    # prediction has to be masked out on both sides explicitly.
+    # numpy: `nan >= x` and `x >= nan` are False. tinygrad spells `a >= b`
+    # as `not (a < b)`, True for a NaN on either side, so a NaN prediction
+    # is masked out on both sides explicitly.
     mask = (targets_values >= topk_values) & (
-        targets_values.isnan() | topk_values.isnan()
+        _nan_mask(targets_values) | _nan_mask(topk_values)
     ).logical_not()
     return mask.any(axis=-1)
 
@@ -523,8 +559,9 @@ def istft(
 
 
 # ---------------------------------------------------------------------------
-# lgamma / gammainc — keras master ops (not in the 3.15.x pin; see the
-# note above `copysign` in numpy.py). Pure Tensor ops, differentiable.
+# lgamma / gammainc — keras 3.16 ops (keras 3.15 has no tests for them;
+# see the note above `copysign` in numpy.py). Pure Tensor ops,
+# differentiable.
 # ---------------------------------------------------------------------------
 
 # Lanczos approximation (g = 7, n = 9): the same constants as keras'
@@ -698,6 +735,9 @@ def gammainc(x1, x2):
     out = ((a_in == 0.0) & (x_in > 0.0)).where(1.0, out)
     out = ((a_in == 0.0) & (x_in == 0.0)).where(_math.nan, out)
     out = ((a_in < 0.0) | (x_in < 0.0)).where(_math.nan, out)
+    # A NaN input is an "edge" above (`<=` is True for it), so it was
+    # computed at the interior point and came out finite.
+    out = (_nan_mask(a_in) | _nan_mask(x_in)).where(_math.nan, out)
     return out.cast(out_dtype)
 
 

@@ -43,7 +43,15 @@ make fuzz       # randomized parity hunt vs the numpy reference
 ```
 
 No clang on your box? The Makefile automatically points `CC` at the zig
-shim (see README). All checks together: `make verify tutorial smoke`.
+shim (`scripts/zigcc`, see README). All checks together: `make verify
+tutorial smoke`.
+
+Two Keras lines are supported and they enter Keras differently: 3.15.x
+through the import hook, 3.16.x loaded by Keras by name. A target runs on
+the keras your `.venv` holds; `make verify KERAS=3.16.0` (or
+`KERAS=3.15.1`) runs it on the other without reinstalling anything. A
+change to the backend sources wants both, and so does the referee:
+`make referee KERAS=3.16.0`.
 
 Running Keras' tests against this backend: clone `keras` at the supported
 release tag, make sure `keras_tinygrad` is imported before `keras` (a
@@ -88,5 +96,5 @@ Implementing an op:
 - `examples/` — runnable smoke and demo scripts.
 - `scripts/` — support-matrix / tally generation and dev tooling.
 
-No clang on your box? The `ziglang` wheel + a `zig cc` shim (translate the
+No clang on your box? The `ziglang` wheel + `scripts/zigcc` (translate the
 target triple, add `-g0`) gives tinygrad a working CPU jit — see the README.

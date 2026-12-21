@@ -12,7 +12,9 @@ import math as _math
 import operator
 
 import numpy as np
+from tinygrad import Device
 from tinygrad import Tensor
+from tinygrad import dtypes as tg_dtypes
 
 from keras.src import tree
 from keras.src.backend.common import standardize_dtype
@@ -94,6 +96,11 @@ def _dtype_of(x):
         return to_keras_dtype(x.dtype)
     if hasattr(x, "dtype"):
         return standardize_dtype(x.dtype)
+    if isinstance(x, (builtins.list, tuple)):
+        # The dtype `convert_to_tensor(x)` gives a nested sequence.
+        return result_type(
+            *[getattr(item, "dtype", type(item)) for item in tree.flatten(x)]
+        )
     return type(x)
 
 
@@ -137,6 +144,27 @@ def _float(x):
     return x
 
 
+def _nan_mask(x):
+    """NaN mask of a float Tensor, read off its bit pattern.
+
+    `x != x` is the usual spelling, and tinygrad's own. tinygrad 0.14.0
+    folds a comparison of a constant expression with itself as if it were
+    an integer one, so `isnan` of a NaN constant -- or of a lazy expression
+    over constants that evaluates to NaN, e.g. a scalar gradient -- answered
+    False (keras 3.16's own `test_custom_gradient_*`). Fixed upstream after
+    the release; the bit test is exact on both, and can go back to
+    `x != x` when the pin moves. Widening to float32 keeps a NaN a NaN.
+    """
+    if not tg_dtypes.is_float(x.dtype):
+        return x != x  # an integer has no NaN; folds to False
+    if x.dtype == tg_dtypes.float64:
+        bits = x.bitcast(tg_dtypes.uint64)
+        return (bits & 0x7FFFFFFFFFFFFFFF) > 0x7FF0000000000000
+    if x.dtype != tg_dtypes.float32:
+        x = x.cast(tg_dtypes.float32)
+    return (x.bitcast(tg_dtypes.uint32) & 0x7FFFFFFF) > 0x7F800000
+
+
 def _norm_axis(axis, ndim):
     if axis is None:
         return None
@@ -169,23 +197,105 @@ def divide(x1, x2):
         a = _float(a)
     if isinstance(b, Tensor) and "float" not in to_keras_dtype(b.dtype):
         b = _float(b)
+    if isinstance(a, Tensor) and isinstance(b, Tensor) and a.uop is b.uop:
+        # x / x. tinygrad 0.14.0 rewrites it to 1 as if float division were
+        # exact; numpy gives NaN where x is 0, infinite or NaN (keras
+        # 3.16's backend-agnostic corrcoef divides a zero variance by
+        # itself and expects the NaN). Correct on tinygrad master; see
+        # architecture "Known leaks".
+        defined = (a != 0) & (a.abs() != float("inf")) & ~_nan_mask(a)
+        return defined.where(1.0, float("nan")).cast(a.dtype)
     return a / b
 
 
 true_divide = divide
 
 
+_FLOAT64_ON_DEVICE = {}
+
+
+def _device_has_float64(device):
+    """Whether the renderer of `device` can emit float64 (WebGPU cannot,
+    nor can an OpenCL device without cl_khr_fp64)."""
+    if not isinstance(device, str):
+        return True
+    known = _FLOAT64_ON_DEVICE.get(device)
+    if known is None:
+        supported = getattr(Device[device].renderer, "supported_dtypes", None)
+        known = supported is None or tg_dtypes.float64 in supported()
+        _FLOAT64_ON_DEVICE[device] = known
+    return known
+
+
+def _float_floor_divmod(a, b):
+    """`(a // b, a % b)` of a float pair, numpy's: the floor is that of the
+    EXACT quotient — where the device has a float64 to compute it in.
+
+    tinygrad's `//` and `%` floor the rounded quotient, which can sit on
+    the next whole number: in float32, 4.2 / 1.4 rounds to 3.0 while the
+    exact quotient of the two float32 values is just below it, so
+    `4.2 // 1.4` was 3 (numpy: 2) and `4.2 % 1.4` was 0 (numpy: 1.4).
+    numpy and JAX divide the exact multiple `a - fmod(a, b)`; tinygrad has
+    no exact fmod, but a quotient taken in a wider float cannot round
+    across a whole number while that number is below 2**29 (past it a
+    float32 holds no fraction to get wrong), and there `q * b` is exact in
+    the wider type too. So: float32 and narrower compute in float64 where
+    the device renders it; on a device that does not (WebGPU: the exported
+    train step), 16-bit floats compute in float32, which is wide enough
+    for them, and float32 keeps the rounded-quotient floor — what every
+    device did before 2026-12-20 — rather than fail to compile. float64
+    operands keep it everywhere: nothing wider to compute in. A zero
+    divisor gives `a / b` and nan, as numpy does.
+    """
+    if not isinstance(a, Tensor):
+        a = Tensor(a, dtype=b.dtype)
+    if not isinstance(b, Tensor):
+        b = Tensor(b, dtype=a.dtype)
+    dtype = a.dtype
+    if dtype != tg_dtypes.float64:
+        if _device_has_float64(a.device):
+            wide = tg_dtypes.float64
+        elif dtype != tg_dtypes.float32:
+            wide = tg_dtypes.float32
+        else:
+            wide = None
+        if wide is not None:
+            a, b = a.cast(wide), b.cast(wide)
+    q = (a / b).floor()
+    r = a - q * b
+    return (q, r) if q.dtype == dtype else (q.cast(dtype), r.cast(dtype))
+
+
+def _is_float_operand(a):
+    return isinstance(a, Tensor) and tg_dtypes.is_float(a.dtype)
+
+
 def floor_divide(x1, x2):
     a, b = _pair(x1, x2)
+    if _is_float_operand(a) or _is_float_operand(b):
+        return _float_floor_divmod(a, b)[0]
     return a // b
 
 
 def divide_no_nan(x1, x2):
     a, b = _pair(x1, x2)
-    a, b = _float(a) if isinstance(a, Tensor) else a, b
-    quotient = a / b
-    bt = b if isinstance(b, Tensor) else convert_to_tensor(b)
-    return (bt == 0).where(0.0, quotient)
+    a = _float(a) if isinstance(a, Tensor) else a
+    if not isinstance(b, Tensor):
+        # A python-scalar divisor is known here and now.
+        return a * 0.0 if b == 0 else a / b
+    zero = b == 0
+    # The division sees 1 where the divisor is 0. `where` picks the 0.0 for
+    # the value either way, but a division by zero in the discarded branch
+    # still reaches the gradient (0 * inf): a loss reduced over an empty
+    # mask came back 0 with a NaN gradient (keras 3.16's
+    # test_divide_no_nan_gradients; `Loss` reduces through this op on every
+    # step). The 1 is ADDED, not selected: on tinygrad 0.14.0
+    # `a / zero.where(1.0, b)` with a constant b (the batch-size divisor)
+    # reaches the renderer as FDIV(1.0, const), which its constant folder
+    # has no entry for (KeyError: Ops.FDIV, keras'
+    # test_quantize_float8_fitting).
+    safe = _float(b) + zero.cast(_float(b).dtype)
+    return zero.where(0.0, a / safe)
 
 
 def matmul(x1, x2):
@@ -229,9 +339,21 @@ def power(x1, x2):
             raise ValueError(
                 "Integers to negative integer powers are not allowed."
             )
+    tg_dtype = to_tinygrad_dtype(dtype)
+    if tg_dtypes.is_float(tg_dtype) and tg_dtype.bitsize < 32:
+        # A 16-bit float result is computed in float32. tinygrad's float
+        # pow is exp2(b * log2(a)) in the operands' own dtype: in float16
+        # that is 3.0**6 == 728 (numpy: 729, exact in float16), in float32
+        # the error is below half a float16 ulp and the cast back rounds to
+        # numpy's answer. Each operand goes to float32 from its OWN dtype:
+        # on tinygrad 0.14.0 an unsigned tensor of 16 bits or more cast to
+        # float16 and used as an exponent dies in the rewriter's range
+        # analysis (a bare AssertionError from `UOp._min_max`).
+        a = convert_to_tensor(x1).cast(tg_dtypes.float32)
+        b = convert_to_tensor(x2).cast(tg_dtypes.float32)
+        return (a**b).cast(tg_dtype)
     a = convert_to_tensor(x1, dtype)
     b = convert_to_tensor(x2, dtype)
-    tg_dtype = to_tinygrad_dtype(dtype)
     if "int" in dtype:
         return _int_power(a, b, tg_dtype)
     out = a**b
@@ -271,6 +393,8 @@ def _int_power(a, b, tg_dtype):
 
 def mod(x1, x2):
     a, b = _pair(x1, x2)
+    if _is_float_operand(a) or _is_float_operand(b):
+        return _float_floor_divmod(a, b)[1]
     return a % b
 
 
@@ -350,11 +474,11 @@ def _nan_preferring(extremum):
             if b != b:  # scalar nan: numpy prefers the tensor operand
                 return _float(a)  # weak float nan still promotes ints
             out = getattr(a, extremum)(b)
-            return (a != a).where(b, out)
+            return _nan_mask(a).where(b, out)
         # Swap each nan for the OTHER operand before the extremum: a lone
         # nan loses, a nan pair stays nan, finite pairs are untouched.
-        a2 = (a != a).where(b, a)
-        b2 = (b != b).where(a, b)
+        a2 = _nan_mask(a).where(b, a)
+        b2 = _nan_mask(b).where(a, b)
         return getattr(a2, extremum)(b2)
 
     return op
@@ -376,7 +500,11 @@ abs = absolute
 
 
 def sign(x):
-    return convert_to_tensor(x).sign()
+    x = convert_to_tensor(x)
+    if tg_dtypes.is_float(x.dtype):
+        # tinygrad's sign of a NaN is 1; numpy's is NaN.
+        return _nan_mask(x).where(x, x.sign())
+    return x.sign()
 
 
 def square(x):
@@ -440,40 +568,35 @@ def log1p(x):
     return (u == builtins.float("inf")).where(u, out)
 
 
-def logaddexp(x1, x2):
+def _logaddexp(x1, x2, exp, log):
+    """log_B(B**x1 + B**x2), `exp` and `log` being those of the base B.
+
+    max(a, b) + log(1 + exp(-|a - b|)): the exponent is <= 0, so nothing
+    overflows, and both the value and the GRADIENT are right at the
+    infinities (keras 3.16's test_logaddexp_gradients): with one infinite
+    operand the correction term is log(1 + 0) with a zero derivative, where
+    the older shifted form m + log(exp(a - m) + exp(b - m)) had inf - inf in
+    its graph and returned a NaN gradient next to the patched-up value.
+    Equal operands (two infinities of one sign included) take d = 0 instead
+    of a - b, which is NaN for infinities; maximum splits its gradient 0.5 /
+    0.5 on a tie, which is the answer there. A NaN operand makes d NaN and
+    so the result.
+    """
     dtype = result_type(_dtype_of(x1), _dtype_of(x2), builtins.float)
     a = convert_to_tensor(x1, dtype)
     b = convert_to_tensor(x2, dtype)
-    m = a.maximum(b)
-    # Overflow-safe: log(e^a + e^b) = m + log(e^(a-m) + e^(b-m)); the
-    # shifted exponents are <= 0, so exp cannot overflow.
-    out = m + ((a - m).exp() + (b - m).exp()).log()
-    inf = builtins.float("inf")
-    # inf - inf = nan poisons the shifted form at the infinities; numpy:
-    # either +inf -> +inf, both -inf -> -inf, any nan -> nan.
-    out = ((a == -inf) & (b == -inf)).where(-inf, out)
-    out = ((a == inf) | (b == inf)).where(inf, out)
-    out = ((a != a) | (b != b)).where(a + b, out)
+    d = (a == b).where(0.0, a - b)
+    out = a.maximum(b) + log(1.0 + exp(-d.abs()))
     tg_dtype = to_tinygrad_dtype(dtype)
     return out.cast(tg_dtype) if out.dtype != tg_dtype else out
+
+
+def logaddexp(x1, x2):
+    return _logaddexp(x1, x2, Tensor.exp, Tensor.log)
 
 
 def logaddexp2(x1, x2):
-    dtype = result_type(_dtype_of(x1), _dtype_of(x2), builtins.float)
-    a = convert_to_tensor(x1, dtype)
-    b = convert_to_tensor(x2, dtype)
-    m = a.maximum(b)
-    # Overflow-safe: log2(2^a + 2^b) = m + log2(2^(a-m) + 2^(b-m)); the
-    # shifted exponents are <= 0, so exp2 cannot overflow.
-    out = m + ((a - m).exp2() + (b - m).exp2()).log2()
-    inf = builtins.float("inf")
-    # inf - inf = nan poisons the shifted form at the infinities; numpy:
-    # either +inf -> +inf, both -inf -> -inf, any nan -> nan.
-    out = ((a == -inf) & (b == -inf)).where(-inf, out)
-    out = ((a == inf) | (b == inf)).where(inf, out)
-    out = ((a != a) | (b != b)).where(a + b, out)
-    tg_dtype = to_tinygrad_dtype(dtype)
-    return out.cast(tg_dtype) if out.dtype != tg_dtype else out
+    return _logaddexp(x1, x2, Tensor.exp2, Tensor.log2)
 
 
 def _binary_float_dtype(x1, x2):
@@ -494,7 +617,7 @@ def heaviside(x1, x2):
     out = (a > 0).where(1.0, (a < 0).where(0.0, b))
     # NaN in x1 passes through (numpy semantics); NaN is neither >0 nor <0,
     # so the where chain above would have picked b.
-    out = (a != a).where(a, out)
+    out = _nan_mask(a).where(a, out)
     tg_dtype = to_tinygrad_dtype(dtype)
     return out.cast(tg_dtype) if out.dtype != tg_dtype else out
 
@@ -525,7 +648,9 @@ def ldexp(x1, x2):
     dtype = result_type(_dtype_of(x1), x2_dtype, float)
     a = convert_to_tensor(x1, dtype)
     b = convert_to_tensor(x2)
-    out = a * (2.0 ** b.cast(a.dtype))
+    # A zero stays the zero it is (sign included), as np.ldexp: past the
+    # exponent range 2.0**b is inf and 0 * inf would be NaN.
+    out = (a == 0).where(a, a * (2.0 ** b.cast(a.dtype)))
     tg_dtype = to_tinygrad_dtype(dtype)
     return out.cast(tg_dtype) if out.dtype != tg_dtype else out
 
@@ -750,7 +875,7 @@ def nancumprod(x, axis=None, dtype=None):
     if to_keras_dtype(x.dtype) == "bool":
         x = x.cast(to_tinygrad_dtype("int32"))
     if "float" in to_keras_dtype(x.dtype):
-        x = (x != x).where(1, x)
+        x = _nan_mask(x).where(1, x)
     return cumprod(x, axis=axis)
 
 
@@ -774,7 +899,7 @@ def nanmedian(x, axis=None, keepdims=False):
     # NaNs are pushed to the tail by replacing them with +inf before the
     # sort; per-slice valid counts pick the true middle element(s), and
     # all-NaN slices come back as NaN.
-    nan_mask = xt != xt
+    nan_mask = _nan_mask(xt)
     s = nan_mask.where(builtins.float("inf"), xt).sort(dim=-1)[0]
     c = nan_mask.logical_not().cast(to_tinygrad_dtype("int32")).sum(axis=-1)
     lo_i = (c - 1).maximum(0) // 2
@@ -800,7 +925,7 @@ def nansum(x, axis=None, keepdims=False):
     elif dtype in ("uint8", "uint16"):
         dtype = "uint32"
     if "float" in dtype:
-        x = (x != x).where(0, x)
+        x = _nan_mask(x).where(0, x)
     x = x.cast(to_tinygrad_dtype(dtype))
     out = x.sum(axis=_norm_axis(axis, x.ndim), keepdim=keepdims)
     tg_dtype = to_tinygrad_dtype(dtype)
@@ -827,7 +952,7 @@ def nanmax(x, axis=None, keepdims=False):
     axis = _norm_axis(axis, x.ndim)
     if "float" not in to_keras_dtype(x.dtype):
         return x.max(axis=axis, keepdim=keepdims)
-    nan_mask = x != x
+    nan_mask = _nan_mask(x)
     out = nan_mask.where(builtins.float("-inf"), x).max(
         axis=axis, keepdim=keepdims
     )
@@ -843,7 +968,7 @@ def nanmin(x, axis=None, keepdims=False):
     axis = _norm_axis(axis, x.ndim)
     if "float" not in to_keras_dtype(x.dtype):
         return x.min(axis=axis, keepdim=keepdims)
-    nan_mask = x != x
+    nan_mask = _nan_mask(x)
     out = nan_mask.where(builtins.float("inf"), x).min(
         axis=axis, keepdim=keepdims
     )
@@ -998,9 +1123,20 @@ def greater(x1, x2):
     return a > b
 
 
+def _or_equal(strict, a, b):
+    # tinygrad spells `a <= b` as `not (a > b)`, which is True as soon as
+    # either side is NaN; numpy says False. Floats take the two-comparison
+    # form, everything else keeps tinygrad's.
+    t = a if isinstance(a, Tensor) else b  # `_pair` leaves one a Tensor
+    if "float" in to_keras_dtype(t.dtype):
+        return strict | (a == b)
+    return None
+
+
 def greater_equal(x1, x2):
     a, b = _pair(x1, x2)
-    return a >= b
+    out = _or_equal(a > b, a, b)
+    return a >= b if out is None else out
 
 
 def less(x1, x2):
@@ -1010,7 +1146,8 @@ def less(x1, x2):
 
 def less_equal(x1, x2):
     a, b = _pair(x1, x2)
-    return a <= b
+    out = _or_equal(a < b, a, b)
+    return a <= b if out is None else out
 
 
 def logical_and(x1, x2):
@@ -1043,7 +1180,12 @@ def where(condition, x1=None, x2=None):
     if isinstance(
         x1, (builtins.bool, builtins.int, builtins.float)
     ) and isinstance(x2, (builtins.bool, builtins.int, builtins.float)):
-        return condition.where(x1, x2)
+        # Two python scalars: Keras' weak-type promotion names the dtype
+        # (int32 / floatx). Left to tinygrad the result is typed `weakint`
+        # / `weakfloat` on 0.14, which maps to no Keras dtype and failed in
+        # the next op that looked at it.
+        dtype = to_tinygrad_dtype(result_type(type(x1), type(x2)))
+        return condition.where(Tensor(x1, dtype=dtype), Tensor(x2, dtype=dtype))
     # _pair converts both branches (raw numpy arrays included) with Keras
     # dtype promotion; python scalars stay weak-typed.
     a, b = _pair(x1, x2)
@@ -1071,7 +1213,7 @@ def isnan(x):
     x = convert_to_tensor(x)
     if "float" not in to_keras_dtype(x.dtype):
         return Tensor.zeros(*x.shape, dtype=to_tinygrad_dtype("bool"))
-    return x != x
+    return _nan_mask(x)
 
 
 def isinf(x):
@@ -1085,7 +1227,7 @@ def isfinite(x):
     x = convert_to_tensor(x)
     if "float" not in to_keras_dtype(x.dtype):
         return Tensor.ones(*x.shape, dtype=to_tinygrad_dtype("bool"))
-    return (x == x) & (x.abs() != float("inf"))
+    return _nan_mask(x).logical_not() & (x.abs() != float("inf"))
 
 
 # ---- rounding ---------------------------------------------------------------
@@ -1464,8 +1606,23 @@ def pad(x, pad_width, mode="constant", constant_values=None):
         raise NotImplementedError(
             f"tinygrad backend: pad mode '{mode}' is not implemented"
         )
-    if isinstance(pad_width[0], int):
-        pad_width = [pad_width] * x.ndim
+    # np.pad's broadcasting of `pad_width`: an int, one (before, after)
+    # pair or a one-pair list stands for every axis, and a pair of length
+    # one is (n, n). keras 3.16's `Pad` hands the one-pair form through
+    # (3.15 expanded it before the backend saw it).
+    if isinstance(pad_width, (builtins.int, Tensor)):
+        pad_width = [(pad_width, pad_width)]
+    elif not isinstance(pad_width[0], (list, tuple)):
+        pad_width = [tuple(pad_width)]
+    pad_width = [(p[0], p[0]) if len(p) == 1 else tuple(p) for p in pad_width]
+    if len(pad_width) == 1:
+        pad_width = pad_width * x.ndim
+    if len(pad_width) != x.ndim:
+        raise ValueError(
+            "`pad_width` must have one (before, after) pair, or one per "
+            f"axis of `x`. Received: pad_width={pad_width} and "
+            f"x.shape={x.shape}"
+        )
 
     def _pad_amount(v):
         # Pad widths are shape metadata, not a differentiable path; a 0-d
@@ -1688,6 +1845,13 @@ def logspace(start, stop, num=50, endpoint=True, base=10, dtype=None, axis=0):
         if endpoint and num > 1:
             exps[-1] = e
         vals = [builtins.float(base) ** v for v in exps]
+        return convert_to_tensor(vals, dtype)
+    host = (builtins.int, builtins.float, np.ndarray, np.generic)
+    if isinstance(start, host) and isinstance(stop, host):
+        # numpy endpoints are host data too (no gradient path either):
+        # np.logspace itself, so the values are numpy's to the last bit
+        # (keras 3.16 asserts logspace(...)[-1] == np.power(10, stop)).
+        vals = np.logspace(start, stop, num=num, endpoint=endpoint, base=base)
         return convert_to_tensor(vals, dtype)
     # Tensor endpoints: output stacks along axis 0.
     s, e = _broadcast_endpoints(start, stop)
@@ -1957,11 +2121,14 @@ def diag(x, k=0):
 
 def diagonal(x, offset=0, axis1=0, axis2=1):
     x = convert_to_tensor(x)
-    return x.diagonal(
-        offset=offset,
-        dim1=_norm_axis(axis1, x.ndim),
-        dim2=_norm_axis(axis2, x.ndim),
-    )
+    dim1, dim2 = _norm_axis(axis1, x.ndim), _norm_axis(axis2, x.ndim)
+    rows, cols = x.shape[dim1], x.shape[dim2]
+    if offset >= cols or -offset >= rows:
+        # An offset past the matrix: numpy's empty diagonal (tinygrad
+        # raises on the negative shrink it would take).
+        rest = [d for i, d in enumerate(x.shape) if i not in (dim1, dim2)]
+        return Tensor.zeros(*rest, 0, dtype=x.dtype)
+    return x.diagonal(offset=offset, dim1=dim1, dim2=dim2)
 
 
 def trace(x, offset=0, axis1=0, axis2=1):
@@ -2293,14 +2460,22 @@ def histogram(x, bins=10, range=None):
         nbins + 1, dtype=to_tinygrad_dtype("float32")
     ) / builtins.float(nbins)
     edges = lo + steps * (hi - lo)
+    # The last edge is `hi` itself, as in np.linspace: lo + 1.0 * (hi - lo)
+    # can round one ulp short of it, and the maximum then falls outside the
+    # closed last bin.
+    edges = edges[:-1].cat(hi.reshape(1))
     xs = x.reshape(-1, 1)
-    ge = xs >= edges[:-1].reshape(1, nbins)
+    # `>=` / `<=` spelled as strict-or-equal: tinygrad's own are negations
+    # of the strict operators, True for a NaN, which counted every NaN in
+    # every bin it was not strictly below (numpy drops NaN).
+    left = edges[:-1].reshape(1, nbins)
+    ge = (xs > left) | (xs == left)
     lt = xs < edges[1:].reshape(1, nbins)
     # Close the last bin: x == hi belongs to it.
     is_last = Tensor.arange(nbins, dtype=to_tinygrad_dtype("int32")).reshape(
         1, nbins
     ) == (nbins - 1)
-    lt = is_last.where(xs <= edges[-1], lt)
+    lt = is_last.where((xs < edges[-1]) | (xs == edges[-1]), lt)
     counts = (ge & lt).cast(to_tinygrad_dtype("int32")).sum(axis=0)
     return counts, edges
 
@@ -2400,7 +2575,7 @@ def nextafter(x1, x2):
     tiny = Tensor(1, dtype=int_dtype).bitcast(tg_dtype)
     out = (x == 0).where((y > 0).where(tiny, -tiny), out)
     out = (x == y).where(y, out)
-    out = ((x != x) | (y != y)).where(x + y, out)
+    out = (_nan_mask(x) | _nan_mask(y)).where(x + y, out)
     return out
 
 
@@ -2443,7 +2618,7 @@ def nan_to_num(x, nan=0.0, posinf=None, neginf=None):
     }.get(dtype, 3.4028234663852886e38)
     posinf = big if posinf is None else posinf
     neginf = -big if neginf is None else neginf
-    x = (x != x).where(nan, x)
+    x = _nan_mask(x).where(nan, x)
     x = (x == float("inf")).where(posinf, x)
     x = (x == float("-inf")).where(neginf, x)
     return x
@@ -2619,7 +2794,7 @@ def _quantile_impl(x, q_vals, q_shape, axis, method, keepdims, nan_aware):
         [x.shape[i] for i in keep] + [n]
     )
     lead = builtins.list(xt.shape[:-1])
-    nan_mask = xt != xt
+    nan_mask = _nan_mask(xt)
     if nan_aware:
         # NaNs sort to the tail as +inf; per-slice valid counts move the
         # virtual index, and all-NaN slices answer NaN.
@@ -2769,7 +2944,7 @@ def nanargmax(x, axis=None, keepdims=False):
     x = convert_to_tensor(x)
     if "float" not in to_keras_dtype(x.dtype):
         return argmax(x, axis=axis, keepdims=keepdims)
-    nan_mask = x != x
+    nan_mask = _nan_mask(x)
     out = argmax(
         nan_mask.where(builtins.float("-inf"), x),
         axis=axis,
@@ -2784,7 +2959,7 @@ def nanargmin(x, axis=None, keepdims=False):
     x = convert_to_tensor(x)
     if "float" not in to_keras_dtype(x.dtype):
         return argmin(x, axis=axis, keepdims=keepdims)
-    nan_mask = x != x
+    nan_mask = _nan_mask(x)
     out = argmin(
         nan_mask.where(builtins.float("inf"), x),
         axis=axis,
@@ -2797,7 +2972,7 @@ def nanargmin(x, axis=None, keepdims=False):
 def nancumsum(x, axis=None, dtype=None):
     x = convert_to_tensor(x, dtype=dtype)
     if "float" in to_keras_dtype(x.dtype):
-        x = (x != x).where(0, x)
+        x = _nan_mask(x).where(0, x)
     return cumsum(x, axis=axis)
 
 
@@ -2810,7 +2985,7 @@ def nanprod(x, axis=None, keepdims=False):
     elif dtype in ("uint8", "uint16"):
         dtype = "uint32"
     if "float" in dtype:
-        x = (x != x).where(1, x)
+        x = _nan_mask(x).where(1, x)
     tg_dtype = to_tinygrad_dtype(dtype)
     if x.dtype != tg_dtype:
         x = x.cast(tg_dtype)
@@ -3042,7 +3217,7 @@ def angle(x):
     # np.angle of a real input is arctan2(0, x): pi where the sign bit is
     # set (including -0.0 and -inf), 0 elsewhere; NaN passes through.
     out = signbit(x).where(_math.pi, 0.0)
-    out = (x != x).where(x, out)
+    out = _nan_mask(x).where(x, out)
     return out.cast(tg_dtype) if out.dtype != tg_dtype else out
 
 
@@ -3153,10 +3328,11 @@ def isreal(x):
 
 
 # ---------------------------------------------------------------------------
-# Ops that exist on keras master (3.16-dev) but not in the 3.15.x pin:
-# same numpy-reference semantics as keras' numpy backend. Keras 3.15's own
-# suite cannot referee them, so tests/test_ops_beyond_pin.py carries the
-# master test cases until the pin moves.
+# Ops that arrived with keras 3.16 (written ahead of it, against keras
+# master): same numpy-reference semantics as keras' numpy backend. Keras
+# 3.16's own suite referees them; 3.15's has no tests for them, and
+# tests/test_ops_beyond_pin.py carries those cases for as long as 3.15.x is
+# inside the pin.
 # ---------------------------------------------------------------------------
 
 

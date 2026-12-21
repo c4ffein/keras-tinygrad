@@ -1,11 +1,11 @@
 # keras-tinygrad examples
 
 Small, self-contained Keras 3 scripts running on the tinygrad backend. Every
-example needs this two-line environment preamble on this box:
+example imports `keras_tinygrad` first, which is all the setup Keras needs.
+On a machine without clang, one line more:
 
 ```bash
-export KERAS_BACKEND=tinygrad   # route Keras 3 onto the tinygrad backend
-export CC=zigcc                 # clang-less machines only: tinygrad's CPU device shells out to $CC; the zigcc shim stands in for clang
+export CC=$PWD/scripts/zigcc    # tinygrad's CPU device shells out to $CC; `scripts/zigcc --install` once, then the shim stands in for clang
 ```
 
 Then run any script with the venv Python, e.g.:

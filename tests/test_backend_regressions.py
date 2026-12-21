@@ -87,13 +87,24 @@ print(GlobalCounters.kernel_count - k0)
 def test_python_scalars_convert_to_const_uops():
     """Scalars must fold as CONST uops (immediates in traced kernels): the
     buffer-backed alternative exported SGD's momentum as zeroed memory and
-    the bundles silently trained plain SGD (m0 README bug #3)."""
+    the bundles silently trained plain SGD (m0 README bug #3).
+
+    Asserted on the whole graph, not on the root op: tinygrad 0.14.0 builds
+    a typed constant as one CONST, tinygrad master (probed at 840de9fea,
+    2026-12-14) as CAST(CONST weakfloat) — `UOp.const` there keeps a bare
+    CONST only at bool/weakint/weakfloat. Both are immediates; what must
+    never appear is storage."""
     out = _run("""
+import json
 import keras_tinygrad, keras
 from keras_tinygrad.src.ops import core
-print(core.convert_to_tensor(0.9).uop.base.op)
+print(json.dumps({str(v): sorted({u.op.name for u in core.convert_to_tensor(v).uop.toposort()})
+                  for v in (0.9, 3, True)}))
 """)
-    assert "CONST" in out, f"python scalar became {out}, not a CONST uop"
+    for value, ops in json.loads(out).items():
+        assert "CONST" in ops and set(ops) <= {"CONST", "CAST"}, (
+            f"python scalar {value} became {ops}, not a constant-only graph"
+        )
 
 
 def test_export_train_step_bakes_the_real_lr():
@@ -262,6 +273,27 @@ print(json.dumps({"errors": errors, "labels": labels, "kernels": meta["kernels"]
     assert got == {"errors": [True, True], "labels": [[1], "float32"], "kernels": True}, got
 
 
+def test_float_mod_and_floor_divide_still_export_to_webgpu():
+    """The exact-quotient `floor_divide` / `mod` of 2026-12-20 computed in
+    float64 on every device, and WGSL has none: a model with a float `mod`
+    in its forward stopped exporting (`KeyError: dtypes.double`). They take
+    float64 only where the device's renderer has it now."""
+    out = _run(
+        _EXPORT_PRELUDE
+        + """
+L = keras.layers
+res = {}
+for name, f in (("mod", lambda t: keras.ops.mod(t, 0.7)), ("floor_divide", lambda t: keras.ops.floor_divide(t, 0.7))):
+    m = keras.Sequential([L.Input((8,)), L.Dense(4), L.Lambda(f), L.Dense(2)])
+    o = export_train_step(m, sgd(), keras.losses.SparseCategoricalCrossentropy(from_logits=True, reduction=None),
+                          batch_size=4, input_shape=(8,), learning_rate=0.01)
+    res[name] = ["f64" in o["js"], len(o["js"]) > 0]
+print(json.dumps(res))
+"""
+    )
+    assert json.loads(out) == {"mod": [False, True], "floor_divide": [False, True]}, out
+
+
 def test_linalg_gradients_are_not_silently_zero():
     """tinygrad 0.13 returns ZERO gradients through a realized tensor, and a
     host read (`.item()`) realizes every `.contiguous()` node upstream of it.
@@ -399,3 +431,151 @@ def test_jitted_train_step_keeps_every_variable_in_step_with_eager():
     }
     assert not bad, f"jit vs eager state diverged: {bad}"
     assert jit["adam/iteration"] == [12.0] and jit["loss/count"] == [96.0], (jit["adam/iteration"], jit["loss/count"])
+
+
+def test_nan_predicates_and_comparisons_follow_numpy():
+    """tinygrad's float algebra is rewritten as if exact, and three ops
+    answered wrong on a NaN (found 2026-12-14 through keras 3.16's own
+    `test_custom_gradient_*`, which asks `isnan` of a scalar gradient):
+
+    - `isnan` / `isfinite` of a NaN CONSTANT: tinygrad 0.14.0 folds a
+      constant compared with itself as an integer comparison, so `x != x`
+      was False. A numpy array input is a buffer and was always right,
+      which is why keras' own isnan tests never saw it.
+    - `less_equal` / `greater_equal`: tinygrad spells `a <= b` as
+      `not (a > b)`, True whenever either side is NaN.
+    """
+    out = _run("""
+import json
+import keras_tinygrad, keras, numpy as np
+from keras import ops
+nan = float("nan")
+c = ops.convert_to_tensor(nan)
+a = np.array([nan, 1.0, nan, 1.0, 2.0, 1.0], "float32")
+b = np.array([1.0, nan, nan, 1.0, 1.0, 2.0], "float32")
+n = lambda t: ops.convert_to_numpy(t).tolist()
+res = {
+    "const_uop": c.uop.op.name,
+    "isnan_const": n(ops.isnan(c)), "isfinite_const": n(ops.isfinite(c)),
+    "isnan_const_expr": n(ops.isnan(ops.multiply(c, 2.0))),
+    "nan_to_num_const": n(ops.nan_to_num(c)),
+}
+for d in ("float16", "float32", "float64", "bfloat16"):
+    v = ops.array([nan, 1.0, float("inf")], dtype=d)
+    res["isnan_" + d] = n(ops.isnan(v))
+    res["isfinite_" + d] = n(ops.isfinite(v))
+for name in ("less_equal", "greater_equal", "less", "greater"):
+    f, ref = getattr(ops, name), getattr(np, name)
+    res[name] = [n(f(a, b)) == ref(a, b).tolist(), n(f(a, 1.0)) == ref(a, 1.0).tolist(),
+                 n(f(1.0, b)) == ref(1.0, b).tolist()]
+res["int_le"] = n(ops.less_equal(np.array([1, 2, 3]), 2))
+print(json.dumps(res))
+""")
+    res = json.loads(out)
+    assert res.pop("const_uop") == "CONST"  # the case under test: no buffer behind the NaN
+    assert res.pop("isnan_const") is True and res.pop("isfinite_const") is False
+    assert res.pop("isnan_const_expr") is True
+    assert res.pop("nan_to_num_const") == 0.0
+    for d in ("float16", "float32", "float64", "bfloat16"):
+        assert res.pop("isnan_" + d) == [True, False, False], d
+        assert res.pop("isfinite_" + d) == [False, True, False], d
+    assert res.pop("int_le") == [True, True, False]
+    assert all(all(v) for v in res.values()), res
+
+
+def test_ops_found_wrong_by_the_keras_316_suites():
+    """Wrong answers that keras 3.16's ops suites found (2026-12-20) and
+    that 3.15's never asked about. All of them were wrong on both lines, so
+    all of them are checked on whichever keras this runs on, against numpy:
+
+    - NaN swallowed by a comparison tinygrad spells as a negation (`<=` is
+      `not >`): `sparse_plus` / `sparse_sigmoid` / `gammainc` returned a
+      finite number for a NaN input, `histogram` counted it; `sign(nan)`
+      was 1; `top_k` ranked NaN nowhere (numpy: highest).
+    - float `floor_divide` / `mod` floored the ROUNDED quotient: 4.2 // 1.4
+      was 3 in float32 (the exact quotient of the two float32 values is
+      just below 3).
+    - `power` in float16 went through a float16 exp2/log2: 3.0 ** 6 == 728.
+    - `logaddexp` / `divide_no_nan` had a NaN gradient where the value had
+      been patched up with a `where`.
+    - `where(cond, 1, 2)` came back typed `weakint`, `ldexp(0.0, 1024)` was
+      NaN, `diagonal` raised on an offset past the matrix, `pad` refused
+      numpy's one-pair `pad_width`, `x / x` was 1 at x == 0.
+    """
+    out = _run("""
+import json
+import keras_tinygrad, keras, numpy as np
+from keras import ops
+from tinygrad import Tensor
+from keras_tinygrad.src.ops import math as kmath, numpy as knp
+nan, inf = float("nan"), float("inf")
+n = lambda t: ops.convert_to_numpy(t)
+same = lambda got, want: bool(np.array_equal(n(got), np.asarray(want), equal_nan=True))
+x = np.array([nan, -2.0, -1.0, 0.0, 1.0, 3.0], "float32")
+res = {
+    "sparse_plus_nan": bool(np.isnan(n(ops.sparse_plus(x))[0])),
+    "sparse_plus_rest": n(ops.sparse_plus(x))[1:].tolist(),
+    "sparse_sigmoid_nan": bool(np.isnan(n(ops.sparse_sigmoid(x))[0])),
+    "sparse_sigmoid_rest": n(ops.sparse_sigmoid(x))[1:].tolist(),
+    "sign": same(ops.sign(x), np.sign(x)),
+    "histogram": n(ops.histogram(np.array([1.0, 10.0, 11.0, 100.0, nan]), bins=5, range=(0, 10))[0]).tolist(),
+    "gammainc_nan": [bool(np.isnan(v)) for v in n(kmath.gammainc(
+        np.array([nan, 2.0, 2.0], "float32"), np.array([1.0, nan, 1.0], "float32")))],
+}
+t = np.array([1.0, nan, 3.0, inf, 2.0, 3.0], "float32")
+vals, idx = ops.top_k(t, k=5)
+res["top_k"] = [same(vals, [nan, inf, 3.0, 3.0, 2.0]), n(idx).tolist()]
+a = np.array([4.2, 0.7, -1.0, 5.0, -5.0], "float32"); b = np.array([1.4, 0.1, 0.1, -3.0, 3.0], "float32")
+res["floor_divide"] = same(ops.floor_divide(a, b), np.floor_divide(a, b))
+res["mod"] = bool(np.allclose(n(ops.mod(a, b)), np.mod(a, b), atol=1e-6))
+res["floor_divide_int"] = same(ops.floor_divide(np.array([7, -7]), np.array([2, 2])), [3, -4])
+p = np.array([[1, 2, 3], [3, 2, 1]]); q = np.array([[4, 5, 6], [3, 2, 1]])
+p16 = p.astype("float16"); want = np.power(p16, q.astype("float16"))
+res["power_f16"] = [same(ops.power(p16, q.astype(d)), want) for d in ("float16", "int32", "uint16", "uint32")]
+w = ops.where(np.array([True, False]), 1, 2)
+res["where"] = [str(keras.backend.standardize_dtype(w.dtype)), n(w).tolist()]
+z = np.array([0.0, -0.0, 0.0, 1.0], "float32"); e = np.array([128, 128, -3, 4], "int32")
+res["ldexp"] = [same(ops.ldexp(z, e), np.ldexp(z, e)), np.signbit(n(ops.ldexp(z, e))).tolist()]
+m = np.arange(12, dtype="float32").reshape(3, 4)
+res["diagonal"] = [list(n(ops.diagonal(m, k)).shape) for k in (5, -5, 4, 1)]
+res["trace"] = [float(n(ops.trace(m, k))) for k in (5, -5)]
+res["pad"] = [list(n(ops.pad(m, pw)).shape) for pw in (1, (1, 2), ((1, 2),), ((1, 2), (3, 4)))]
+v = knp.convert_to_tensor(np.array([0.0, 2.0, inf, nan], "float32"))
+res["x_over_x"] = same(knp.divide(v, v), [nan, 1.0, nan, nan])
+
+def grads(f, *arrays):
+    ts = [Tensor(np.asarray(a, "float32")) for a in arrays]
+    gs = f(*ts).sum().gradient(*ts)
+    return [g.numpy().tolist() for g in gs]
+
+la = np.array([inf, 5.0, -inf, inf, nan], "float32"); lb = np.array([5.0, -inf, -inf, inf, 1.0], "float32")
+res["logaddexp_value"] = same(ops.logaddexp(la, lb), [inf, 5.0, -inf, inf, nan])
+res["logaddexp_grad"] = grads(knp.logaddexp, [-4.0, 0.0, inf, 5.0], [-4.0, 0.0, 5.0, -inf])
+res["logaddexp2_grad"] = grads(knp.logaddexp2, [-4.0, 0.0, inf, 5.0], [-4.0, 0.0, 5.0, -inf])
+res["divide_no_nan"] = n(ops.divide_no_nan(np.array([1.0, 2.0], "float32"), np.array([0.0, 2.0], "float32"))).tolist()
+res["divide_no_nan_grad"] = grads(knp.divide_no_nan, [1.0, 2.0], [0.0, 2.0])
+print(json.dumps(res))
+""")
+    res = json.loads(out)
+    assert res.pop("sparse_plus_nan") and res.pop("sparse_sigmoid_nan")
+    assert res.pop("sparse_plus_rest") == [0.0, 0.0, 0.25, 1.0, 3.0]
+    assert res.pop("sparse_sigmoid_rest") == [0.0, 0.0, 0.5, 1.0, 1.0]
+    assert res.pop("sign") is True
+    assert res.pop("histogram") == [1, 0, 0, 0, 1]  # 10.0 closes the last bin; 11, 100 and NaN are outside
+    assert res.pop("gammainc_nan") == [True, True, False]
+    assert res.pop("top_k") == [True, [1, 3, 2, 5, 4]]  # NaN first, then inf; the two 3.0 in index order
+    assert res.pop("floor_divide") is True and res.pop("mod") is True and res.pop("floor_divide_int") is True
+    assert res.pop("power_f16") == [True] * 4
+    assert res.pop("where") == ["int32", [1, 2]]
+    assert res.pop("ldexp") == [True, [False, True, False, False]]
+    assert res.pop("diagonal") == [[0], [0], [0], [3]]
+    assert res.pop("trace") == [0.0, 0.0]
+    assert res.pop("pad") == [[5, 6], [6, 7], [6, 7], [6, 11]]
+    assert res.pop("x_over_x") is True
+    assert res.pop("logaddexp_value") is True
+    for name in ("logaddexp_grad", "logaddexp2_grad"):
+        ga, gb = res.pop(name)
+        assert ga == [0.5, 0.5, 1.0, 1.0] and gb == [0.5, 0.5, 0.0, 0.0], (name, ga, gb)
+    assert res.pop("divide_no_nan") == [0.0, 1.0]
+    assert res.pop("divide_no_nan_grad") == [[0.0, 0.5], [0.0, -0.5]]
+    assert not res, f"unchecked: {sorted(res)}"

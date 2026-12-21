@@ -6,8 +6,18 @@ on:
   pull_request:
 
 jobs:
+  # Both supported keras lines: 3.15.x enters through the import hook,
+  # 3.16.x is loaded by keras by name.
+  # The Makefile reads KERAS from the environment and overlays that keras
+  # on the project venv.
   verify:
     runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        keras: ["3.15.1", "3.16.0"]
+    env:
+      KERAS: ${{ matrix.keras }}
     steps:
       - uses: actions/checkout@v4
       - uses: astral-sh/setup-uv@v5
@@ -21,7 +31,7 @@ jobs:
         run: make smoke
       - name: Every other example runs and passes its own assertion
         run: make examples
-      - name: Loader anchors match installed keras
+      - name: Loader anchors match installed keras (3.15.x; on 3.16 the check says there is no hook)
         run: make vendor-check
       - name: README numbers internally consistent
         run: make readme-check

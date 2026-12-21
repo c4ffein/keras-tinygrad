@@ -1,0 +1,22 @@
+# Known failures of the referee tree (keras/src/layers) on keras 3.16.x —
+# one pytest id per line. scripts/referee.sh exits 1 on ANY difference from
+# the live run, in either direction; move a line only with the tally that
+# justifies it. Why each fails: README "Verified against Keras' own test
+# suite". (3.15's two `test_quantize_float8` entries are gone: 3.16 rewrote
+# those tests on `ops.grad`, which this backend implements.)
+#
+# Of record since 2026-12-21 (v3.16.0 tag, tinygrad 0.14.0): 3 failed /
+# 2,316 passed / 227 skipped in the shared process, plus the `!` entry.
+#
+# A line starting with `!` is a test that takes the whole run down — here
+# RandAugment's randomness test, a lazy graph tinygrad 0.14.0 cannot
+# schedule in bounded time or memory (25 minutes alone without finishing;
+# inside the tree it drove the process to 9.6 GB until the kernel killed
+# the run; fine on tinygrad master). scripts/referee.sh leaves a `!` test
+# out of the shared process and runs it afterwards in a process of its own
+# under a hard time and memory limit, FAILED when killed. It is run every
+# time, never skipped, and reported as NOW PASSING the day it passes.
+keras/src/layers/preprocessing/image_preprocessing/auto_contrast_test.py::AutoContrastTest::test_auto_contrast_different_values_per_channel
+! keras/src/layers/preprocessing/image_preprocessing/rand_augment_test.py::RandAugmentTest::test_random_augment_randomness
+keras/src/layers/preprocessing/image_preprocessing/random_crop_test.py::RandomCropTest::test_dict_input
+keras/src/layers/preprocessing/image_preprocessing/random_crop_test.py::RandomCropTest::test_random_crop

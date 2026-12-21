@@ -9,6 +9,8 @@ check that needs no clone:
   --self-check  Every ``_loader.py`` patch anchor occurs exactly once in
                 the *installed* stock keras, so the import hook's
                 exact-string patches will apply.  (Also the default.)
+                On keras >= 3.16, which loads the backend by name, there
+                is no hook and the check says so.
 
 The referee (Keras' own test suite against this package) lives in
 ``scripts/referee.sh``; it clones the pinned keras tag itself.
@@ -103,6 +105,14 @@ def cmd_self_check():
     if spec is None or not spec.submodule_search_locations:
         sys.exit("error: no installed keras package found")
     keras_pkg_dir = list(spec.submodule_search_locations)[0]
+    # keras >= 3.16 loads `keras_tinygrad.src` by name: the hook is not
+    # installed there and has no anchors to hold (same marker as the
+    # package's own probe, read off the file so no keras import happens).
+    config = os.path.join(keras_pkg_dir, "src", "backend", "config.py")
+    if os.path.exists(config) and "def backend_is_pluggable(" in read(config):
+        print("== loader patch anchors vs installed keras ==")
+        print("  OK  this keras loads backends by name (keras_<name>.src): no import hook, no anchors to check")
+        return 0
     return 0 if report_anchors(keras_pkg_dir, "installed keras", expect="unpatched") else 1
 
 

@@ -10,19 +10,20 @@ tutorial and the code ever disagree, CI goes red — this page cannot rot.
 pip install keras-tinygrad     # or: uv add keras-tinygrad
 ```
 
-That pulls stock PyPI `keras` (3.15.x) and `tinygrad` next to it. Nothing
-is forked or vendored; see the README for how the import hook works.
+That pulls stock PyPI `keras` (3.15.x or 3.16.x) and `tinygrad` next to
+it. Nothing is forked or vendored; see the README for how it gets in.
 
 ## The one rule
 
-`import keras_tinygrad` **before** `import keras`. Importing it installs
-the import hook and — if `KERAS_BACKEND` is unset — defaults it to
-`tinygrad` (an explicit setting always wins; the hook never hijacks a
-backend you chose). If keras was already imported you get an immediate
-`RuntimeError`, never a half-patched install.
+`import keras_tinygrad` **before** `import keras`. Importing it defaults
+`KERAS_BACKEND` to `tinygrad` if it is unset (an explicit setting always
+wins; a backend you chose is never hijacked). On Keras 3.16 that is all
+there is to it: Keras loads the package by name. On Keras 3.15 the import
+also installs an import hook, and if keras was already imported you get
+an immediate `RuntimeError`, never a half-patched install.
 
 ```python
-import keras_tinygrad  # must come first: installs the import hook
+import keras_tinygrad  # must come first
 
 import keras
 import numpy as np
@@ -120,15 +121,16 @@ except NotImplementedError as exc:
 ## Picking a different backend
 
 `keras_tinygrad` only *defaults* the backend. `KERAS_BACKEND=numpy` (or
-jax, torch, tensorflow) in the environment wins, and the import hook stays
+jax, torch, tensorflow) in the environment wins, and this package stays
 inert for that process. This makes A/B-ing backends a matter of an env var.
 
 ## No clang on your box?
 
 tinygrad's CPU jit shells out to `clang`. The `ziglang` PyPI wheel is a
 drop-in substitute: a shim that translates the target triple and execs
-`zig cc`. Point `CC` at the shim (the repo Makefile does this
-automatically when clang is absent). Details in the README.
+`zig cc`. Point `CC` at the shim — `scripts/zigcc` in the repo, which the
+Makefile installs and uses by itself when clang is absent. Details in the
+README.
 
 ## What's supported
 

@@ -13,8 +13,10 @@ from tinygrad import dtypes as tg_dtypes
 from tinygrad.dtype import DType
 
 from keras.src import tree
+from keras.src.backend import config as _keras_config
 from keras.src.backend.common import KerasVariable
 from keras.src.backend.common import standardize_dtype
+from keras.src.backend.common import dtypes as _keras_dtypes
 from keras.src.backend.common.dtypes import result_type
 from keras.src.backend.common.keras_tensor import KerasTensor
 from keras.src.backend.common.stateless_scope import StatelessScope
@@ -28,11 +30,11 @@ class MissingOpError(NotImplementedError, AttributeError):
     It IS a ``NotImplementedError``, so a direct call stays loud (no silent
     fallback, ever). It is ALSO an ``AttributeError``, so ``hasattr(module,
     name)`` / ``getattr(module, name, default)`` report absence instead of
-    crashing the probe: keras master (3.16-dev) checks
-    ``hasattr(backend.ops.numpy, "copysign")`` and friends before choosing
-    between the backend's op and its own backend-agnostic fallback, and a
-    plain ``NotImplementedError`` escaping that probe would fail even the
-    ops keras could have computed without us.
+    crashing the probe: keras >= 3.16 checks
+    ``hasattr(backend.ops.nn, "layer_normalization")`` and friends before
+    choosing between the backend's op and its own backend-agnostic
+    fallback, and a plain ``NotImplementedError`` escaping that probe would
+    fail even the ops keras could have computed without us.
     """
 
 
@@ -167,8 +169,23 @@ def to_keras_dtype(tg_dtype):
     return KERAS_DTYPES[tg_dtype]
 
 
+# keras-core's `standardize_dtype` reads `dtype.name` off any object it does
+# not know, and tinygrad's `DType.name` is the C spelling ("float", "half",
+# "char"), which is not a Keras dtype name. keras 3.16 has no backend hook
+# there, but the first thing the function does with a non-string is look it
+# up in `PYTHON_DTYPES_MAP` -- so the tinygrad DTypes are registered in that
+# table, each under its Keras name. Additive: only keys that are tinygrad
+# objects, none of which the table could have held. On keras 3.15.x the
+# import hook's shim (the fifth patch) sits right after that lookup and
+# finds a string already.
+for _tg_dtype, _keras_name in KERAS_DTYPES.items():
+    _keras_dtypes.PYTHON_DTYPES_MAP.setdefault(_tg_dtype, _keras_name)
+
+
 def standardize_dtype_hook(dtype):
-    """Plugin-protocol hook (see keras.src.backend.plugins): map tinygrad
+    """Hook of the plugin-backends PoC this package was first piloted on
+    (`keras.src.backend.plugins`; no released keras reads it -- keras 3.16
+    is served by the `PYTHON_DTYPES_MAP` registration above): map tinygrad
     DType objects to Keras dtype names inside keras-core's
     `standardize_dtype`. tinygrad `DType.name` spellings ("float", "half",
     ...) don't match the Keras names, so the generic name-based fallbacks
@@ -419,6 +436,31 @@ class Variable(KerasVariable):
         return arr
 
 
+# keras >= 3.16: `keras.config.x64_mode()`. Under "off" — the default on
+# every backend but tensorflow, and the only mode keras lets a backend
+# outside its own list be in — an op computes a 64-bit input in its 32-bit
+# counterpart, as JAX does with x64 disabled. keras' numpy backend gets
+# there through `convert_to_tensor` (`np.array(x, dtype=result_type(...))`,
+# and that `result_type` narrows), so this one does the same: a 64-bit
+# tensor exists where a dtype was asked for by name (`ones(dtype="int64")`,
+# `cast`) and the first op to convert it without one narrows it. keras 3.15
+# has no such mode: an existing 64-bit tensor stays 64-bit there.
+_BIT64_TO_BIT32 = {
+    tg_dtypes.float64: tg_dtypes.float32,
+    tg_dtypes.int64: tg_dtypes.int32,
+    tg_dtypes.uint64: tg_dtypes.uint32,
+}
+_x64_mode = getattr(_keras_config, "x64_mode", None)
+# The keras line this process runs on, for the few ops whose numpy reference
+# changed meaning between the two (the numpy backend OF THE INSTALLED KERAS
+# is the semantic reference). Same probe as the package's `__init__`.
+KERAS_GE_316 = hasattr(_keras_config, "backend_is_pluggable")
+
+
+def _x64_mode_is_off():
+    return _x64_mode is not None and _x64_mode() == "off"
+
+
 def convert_to_tensor(x, dtype=None, sparse=None, ragged=None):
     if sparse:
         raise ValueError("`sparse=True` is not supported with tinygrad backend")
@@ -437,7 +479,12 @@ def convert_to_tensor(x, dtype=None, sparse=None, ragged=None):
             return x.value.cast(to_tinygrad_dtype(dtype))
         return x.value
     if isinstance(x, Tensor):
-        if dtype and dtype != to_keras_dtype(x.dtype):
+        if dtype is None:
+            narrow = _BIT64_TO_BIT32.get(x.dtype)
+            if narrow is not None and _x64_mode_is_off():
+                return x.cast(narrow)
+            return x
+        if dtype != to_keras_dtype(x.dtype):
             return x.cast(to_tinygrad_dtype(dtype))
         return x
     if dtype is None:
@@ -498,6 +545,26 @@ def convert_to_tensor(x, dtype=None, sparse=None, ragged=None):
     return out
 
 
+def _numpy(x):
+    """`x.numpy()`, past one tinygrad 0.14.0 bug.
+
+    A realized buffer behind a `detach()` and then a pair of movement ops
+    that cancel out -- `transpose(transpose(v))`, `flip(flip(v))` on a
+    Variable's value, which is always detached -- cannot be read: the
+    rewriter folds the pair, realize finds nothing to compute, and the
+    buffer lookup refuses the view it is left with ("non-contiguous view
+    is not supported"). Loud, never a wrong value; fixed upstream after the
+    release. keras 3.16's int4 `ReversibleEmbedding` quantization reads
+    exactly that shape. Only that error is retried, through a copy.
+    """
+    try:
+        return x.numpy()
+    except RuntimeError as e:
+        if "non-contiguous view" not in str(e):
+            raise
+        return x.clone().numpy()
+
+
 def convert_to_numpy(x):
     if isinstance(x, ComplexTensor):
         # Terminal exit for complex-lite values (never a gradient path).
@@ -508,20 +575,17 @@ def convert_to_numpy(x):
         x = x.value
     if isinstance(x, Tensor):
         keras_dtype = KERAS_DTYPES.get(x.dtype)
-        if keras_dtype is not None and keras_dtype.startswith("float8"):
-            # tinygrad's `.numpy()` materializes fp8 tensors as plain float32
-            # arrays; every other backend hands back an ml_dtypes float8
-            # array, so re-quantize the buffer to the true storage dtype.
+        if keras_dtype in ("bfloat16", "float8_e4m3fn", "float8_e5m2"):
+            # tinygrad's `.numpy()` materializes bfloat16 and fp8 tensors as
+            # plain float32 arrays; every other backend hands back an
+            # ml_dtypes array of the true storage dtype, so re-quantize the
+            # buffer to it (float32 holds every value of all three exactly).
             # (Terminal conversion — never a gradient path.)
             import ml_dtypes
 
-            ml_dtype = (
-                ml_dtypes.float8_e4m3fn
-                if keras_dtype == "float8_e4m3fn"
-                else ml_dtypes.float8_e5m2
-            )
+            ml_dtype = getattr(ml_dtypes, keras_dtype)
             return x.detach().cast(tg_dtypes.float32).numpy().astype(ml_dtype)
-        return x.detach().numpy()
+        return _numpy(x.detach())
     return np.array(x)
 
 
@@ -540,8 +604,10 @@ def cast(x, dtype):
 
 
 def host_read(x):
-    """Read a Tensor's value onto the host (a numpy array) WITHOUT cutting the
-    autograd graph of anything that shares nodes with it.
+    """Read a Tensor's value onto the host (a numpy array). Inside the
+    trainer's tape (`in_custom_gradient_tape`: the forward of a train step)
+    the read does NOT cut the autograd graph of anything that shares nodes
+    with it; outside the tape it is tinygrad's plain read.
 
     tinygrad (0.13 and 0.14, probed 2026-09-28) realizes a read by swapping,
     on EVERY live tensor, each node the read materialized (`.contiguous()`
@@ -550,16 +616,33 @@ def host_read(x):
     Detaching the read tensor changes nothing (the nodes are the same
     objects). So every op that reads a data-dependent value host-side (a
     predicate, a count, a shape argument that arrived as a tensor) goes
-    through here: the read happens, then every other tensor's graph is put
-    back — the value is what it was, the materialized intermediates are
-    dropped (recomputed once, later, with the graph), and the gradient path
-    is intact. Receipts: tests/test_host_reads.py. Under the train-step JIT
-    a host read still raises at capture (loud fallback to eager, where this
-    applies)."""
+    through here: under the tape the read happens, then every other
+    tensor's graph is put back — the value is what it was, the materialized
+    intermediates are dropped, and the gradient path is intact. Receipts:
+    tests/test_host_reads.py. Under the train-step JIT a host read still
+    raises at capture (loud fallback to eager, where this applies).
+
+    Why only under the tape: dropping the intermediates makes EVERY read
+    re-execute its whole upstream. Applied to all eager use (2026-09-28 to
+    2026-12-14) that was quadratic wherever an op reads repeatedly while
+    the graph grows — keras' `Equalization` does 27 reads per call
+    (`bincount`, `nonzero`): three of them chained cost 4276 kernels
+    instead of 621, and keras' own
+    `RandAugmentTest::test_random_augment_randomness` went from 171 s to
+    the referee's 900 s timeout. Outside a train step nothing the backend
+    owns differentiates, and a plain read keeps what it computed. The
+    price, stated: raw-tinygrad code that calls a keras op with a host
+    read and THEN takes `Tensor.gradient` through a graph sharing nodes
+    with it gets tinygrad 0.14's own read semantics (wrong gradient
+    upstream of the materialized nodes) unless it opens
+    `custom_gradient_tape()` around the forward, as the trainer does.
+    tinygrad master (840de9f) no longer swaps on a host read at all."""
     if x.dtype == tg_dtypes.bfloat16:  # tinygrad has no host format for it
         x = x.cast(tg_dtypes.float32)
+    if not in_custom_gradient_tape():
+        return _numpy(x)
     live = [(t, t.uop) for ref in list(_all_tensors) if (t := ref()) is not None]
-    out = x.numpy()
+    out = _numpy(x)
     for t, uop in live:
         if t.uop is not uop:
             t.uop = uop
@@ -576,10 +659,22 @@ def cond(pred, true_fn, false_fn):
 
 def vectorized_map(function, elements):
     if not isinstance(elements, (list, tuple)):
+        elements = convert_to_tensor(elements)
         return Tensor.stack(
             *[function(elements[i]) for i in range(elements.shape[0])]
         )
+    if not elements:
+        raise ValueError("`elements` cannot be empty.")
+    elements = [convert_to_tensor(x) for x in elements]
     batch_size = elements[0].shape[0]
+    for i, x in enumerate(elements):
+        if x.shape[0] != batch_size:
+            raise ValueError(
+                "All elements passed to `vectorized_map` must have the "
+                f"same batch size (dimension 0). Element at index 0 has "
+                f"batch size {batch_size}, but element at index {i} has "
+                f"batch size {x.shape[0]}."
+            )
     outputs = [
         function([x[index] for x in elements]) for index in range(batch_size)
     ]
@@ -693,6 +788,31 @@ def scan(f, init, xs=None, length=None, reverse=False, unroll=1):
     init_flat = [convert_to_tensor(init) for init in init_flat]
     init = pack_output(init_flat)
     dummy_y = [Tensor.zeros(*init.shape, dtype=init.dtype) for init in init_flat]
+
+    if n == 0:
+        # Nothing to stack, so trace `f` once, symbolically, for the shapes
+        # of `ys` (the numpy backend since keras 3.16; its helper,
+        # `backend_utils.empty_scan_ys_spec`, is spelled out here so keras
+        # 3.15.x gets the same answer).
+        def spec(x, drop=0):
+            return KerasTensor(x.shape[drop:], to_keras_dtype(x.dtype))
+
+        init_spec = tree.map_structure(spec, init)
+        xs_spec = None
+        if len(xs_flat) > 0:
+            xs_spec = tree.map_structure(
+                lambda x: spec(x, drop=1), pack_input(xs_flat)
+            )
+        _, ys_spec = compute_output_spec(f, init_spec, xs_spec)
+        if ys_spec is None:
+            ys_spec = dummy_y
+        stacked_y = tree.map_structure(
+            lambda y: Tensor.zeros(
+                0, *y.shape, dtype=to_tinygrad_dtype(y.dtype)
+            ),
+            ys_spec,
+        )
+        return init, stacked_y
 
     carry = init
     ys = []
@@ -1150,6 +1270,53 @@ def compute_gradients(loss, targets, blocks=None):
         for i, g in enumerate(grads):
             totals[i] = g if totals[i] is None else totals[i] + g
     return totals
+
+
+def grad(f, argnums=0):
+    """`keras.ops.grad` (keras >= 3.16): the gradient of `f` w.r.t. the
+    positional arguments at `argnums`, on concrete tensors.
+
+    Each differentiated leaf is a fresh detached node, so the gradient is
+    w.r.t. the argument as passed and never leaks into whatever graph
+    produced it. `f` runs under a custom-gradient tape -- the same contract
+    as the trainer's forward: `custom_gradient` blocks are honored, and
+    host reads inside `f` keep the graph differentiable (invariant 12). A
+    non-scalar output is summed, like every other backend's tape does.
+    """
+
+    def grad_fn(*args, **kwargs):
+        # Not at module level: the helper arrived with the op, in 3.16.
+        from keras.src.backend.common.backend_utils import standardize_argnums
+
+        positions = standardize_argnums(argnums, len(args))
+        args = list(args)
+        seen = []
+
+        def leaf(x):
+            x = convert_to_tensor(x).detach()
+            # One tensor passed at two differentiated positions is ONE uop,
+            # and both positions would then receive the total (the aliasing
+            # `custom_gradient` documents above). x + 0.0 from a fresh
+            # realized buffer is exact and never merges.
+            if builtins.any(x.uop is s for s in seen):
+                zero = Tensor.zeros((), dtype=x.dtype, device=x.device)
+                x = (x + zero.realize()).detach()
+            seen.append(x.uop)
+            return x
+
+        for i in positions:
+            args[i] = tree.map_structure(leaf, args[i])
+        inputs = [args[i] for i in positions]
+        leaves = tree.flatten(inputs)
+        with custom_gradient_tape() as blocks:
+            output = convert_to_tensor(f(*args, **kwargs)).sum()
+            leaf_grads = compute_gradients(output, leaves, blocks)
+        grads = tree.pack_sequence_as(inputs, leaf_grads)
+        if isinstance(argnums, int):
+            return grads[0]
+        return tuple(grads)
+
+    return grad_fn
 
 
 @contextlib.contextmanager

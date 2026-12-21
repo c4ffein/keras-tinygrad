@@ -1,6 +1,10 @@
-"""Import-time machinery that grafts the tinygrad backend onto stock Keras.
+"""Import-time machinery that grafts the tinygrad backend onto Keras 3.15.x.
 
-Stock Keras 3 hardcodes its backend dispatch as ``elif`` chains that
+Keras >= 3.16 loads ``keras_tinygrad.src`` by name and none of this runs
+(``keras_tinygrad/__init__.py`` decides; the anchors below no longer match
+there, so a forced ``install()`` refuses loudly).
+
+Keras 3.15.x hardcodes its backend dispatch as ``elif`` chains that
 ``raise`` at import time for unknown backends, in four modules, plus two
 behavioral special-cases: ``standardize_dtype`` and ``DynamicBackend``'s
 per-backend branch.  There is no plugin hook, so we install a
@@ -12,7 +16,7 @@ fails loudly with a version-mismatch error -- we never guess and never let
 Keras fall through to its own "Unable to import backend" error.
 
 The patches import the backend as the plain package ``keras_tinygrad.src``
--- the same module keras' pluggable_backend branch resolves for
+-- the same module keras >= 3.16 resolves by name for
 ``KERAS_BACKEND=tinygrad`` (``keras_<name>.src``).  Nothing is served under
 a ``keras.src.backend.tinygrad`` alias: stock keras never builds a backend
 module name dynamically, so the six patched import sites are the only
@@ -192,14 +196,20 @@ _FINDER = None
 # Keras versions the full referee battery has been run against (the
 # keras-watch canary opens a PR appending here when a new release passes
 # its checks; the FULL battery is still a manual pre-merge step). This
-# list gates only a WARNING: the anchor exactly-once checks below are the
-# real, never-bypassable compatibility proof — an unlisted version whose
-# anchors match works and merely warns; one whose anchors drifted fails
-# loudly regardless of any list.
-VERIFIED_KERAS_VERSIONS = ("3.15.0", "3.15.1")
+# list gates only a WARNING. On keras 3.15.x the anchor exactly-once checks
+# below are the real, never-bypassable compatibility proof — an unlisted
+# version whose anchors match works and merely warns; one whose anchors
+# drifted fails loudly regardless of any list. On keras >= 3.16 there are
+# no anchors: the backend contract is keras' own (`backend.ops.*`,
+# `backend.random`, `backend.rnn`, `trainer.Trainer`), it moved between
+# 3.15 and 3.16, and the pip pin plus this warning are what stand between
+# a user and the next move — so a new 3.16.x or 3.17 goes on this list only
+# after the whole referee, ops suites included (3.16.0: 2026-12-21,
+# HANDOFF.md), not on the canary's repo tests alone.
+VERIFIED_KERAS_VERSIONS = ("3.15.0", "3.15.1", "3.16.0")
 
 
-def _warn_if_unverified_keras():
+def _warn_if_unverified_keras(hook=True):
     if os.environ.get("KERAS_TINYGRAD_NO_VERSION_WARNING") == "1":
         return
     try:
@@ -211,13 +221,16 @@ def _warn_if_unverified_keras():
     if installed not in VERIFIED_KERAS_VERSIONS:
         import warnings
 
+        proof = (
+            " The loader's exact-once anchor checks still verify patchability — a mismatch fails loudly at import."
+            if hook
+            else ""
+        )
         warnings.warn(
             f"keras {installed} has not been referee-verified with this "
             f"keras-tinygrad release (verified: "
-            f"{', '.join(VERIFIED_KERAS_VERSIONS)}). The loader's "
-            "exact-once anchor checks still verify patchability — a "
-            "mismatch fails loudly at import. Silence this warning with "
-            "KERAS_TINYGRAD_NO_VERSION_WARNING=1.",
+            f"{', '.join(VERIFIED_KERAS_VERSIONS)}).{proof} Silence this "
+            "warning with KERAS_TINYGRAD_NO_VERSION_WARNING=1.",
             stacklevel=3,
         )
 

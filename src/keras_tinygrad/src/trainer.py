@@ -29,6 +29,7 @@ from keras.src import tree
 from keras.src.backend.common import standardize_dtype
 from keras.src.backend.common.keras_tensor import KerasTensor
 from keras_tinygrad.src.ops.core import compute_gradients
+from keras_tinygrad.src.ops.core import convert_to_numpy
 from keras_tinygrad.src.ops.core import convert_to_tensor
 from keras_tinygrad.src.ops.core import custom_gradient_tape
 from keras_tinygrad.src.ops.core import device_rng_enabled
@@ -363,7 +364,14 @@ class _TrainStepJit:
             v._value = pin
 
 
-class TinygradTrainer(base_trainer.Trainer):
+# keras 3.16 renamed the backend-agnostic base class (`Trainer` there is the
+# name each backend's own subclass carries); 3.15.x has it as `Trainer`.
+_BaseTrainer = (
+    getattr(base_trainer, "BaseTrainer", None) or base_trainer.Trainer
+)
+
+
+class TinygradTrainer(_BaseTrainer):
     def __init__(self):
         super().__init__()
         self.train_function = None
@@ -417,6 +425,37 @@ class TinygradTrainer(base_trainer.Trainer):
                 [variable.value for variable in trainable_weights],
                 tape_blocks,
             )
+            # ONE schedule for the loss and every gradient, before anything
+            # consumes them. Left lazy, the tracker update below and each
+            # variable assign inside `optimizer.apply` realize on their
+            # own, and every one of those realizes re-executes the stretch
+            # of the backward graph it shares with the others — the
+            # backward pass ran once per weight, more or less. Measured
+            # 2026-12-14 (CPU, kernels per steady train step, before ->
+            # after; losses equal to the last digit or 1 ulp):
+            #   LSTM(32) T=10   tinygrad 0.14.0  322 -> 128  (0.55 -> 0.29 s)
+            #                   eager            299 -> 105  (7.1  -> 1.7 s)
+            #                   master 840de9f   760 -> 128  (0.57 -> 0.25 s)
+            #   Conv+BN+Dropout tinygrad 0.14.0  307 -> 114  (89 -> 25 ms)
+            #                   master 840de9f   322 -> 115  (150 -> 44 ms)
+            #   MLP sgd / adam  28 -> 30 / 50 -> 46 (the gradients now own
+            #                   a buffer each: the cost of this line).
+            # bench/ (same day, HEAD vs this, steady step): MLP 30.3 ->
+            # 14.6 ms, CNN 331 -> 67 ms, LSTM 744 -> 794 ms. The LSTM row
+            # is the cost showing: its Embedding(10000, 64) gradient is a
+            # dense one-hot reduce, 324 ms fused into the momentum update
+            # and 416 ms as a kernel of its own, while the recurrence went
+            # 76 -> 40 ms (first step 56 -> 32 s).
+            # On 0.14.0 a `.contiguous()` node materialized by one realize
+            # is at least reused by the next (two tensors over one such
+            # node, realized one after the other: 3 + 2 kernels); master
+            # recomputes it (3 + 3), hence its LSTM row — every rnn cut
+            # ran once per consumer. Still AFTER compute_gradients: the
+            # ORDER note above holds.
+            pending = [g for g in gradients if isinstance(g, Tensor)]
+            if isinstance(loss, Tensor):
+                pending.append(loss)
+            Tensor.realize(*pending)
         self._loss_tracker.update_state(
             loss,
             sample_weight=next(
@@ -756,7 +795,7 @@ class TinygradTrainer(base_trainer.Trainer):
             # Realize per batch: holding lazy tensors across loop iterations
             # defers buffer reads past their validity.
             batch_outputs = tree.map_structure(
-                backend.convert_to_numpy, batch_outputs
+                convert_to_numpy, batch_outputs
             )
             outputs = append_to_outputs(batch_outputs, outputs)
             callbacks.on_predict_batch_end(end_step, {"outputs": batch_outputs})
@@ -890,11 +929,11 @@ class TinygradTrainer(base_trainer.Trainer):
         self.make_predict_function()
         batch_outputs = self.predict_function([(x,)])
         batch_outputs = tree.map_structure(
-            backend.convert_to_numpy, batch_outputs
+            convert_to_numpy, batch_outputs
         )
         return batch_outputs
 
 
-# Plugin-protocol name (see keras.src.backend.plugins): the generic
-# dispatch imports `trainer.Trainer`.
+# The name keras >= 3.16 reads (`keras_<name>.src.trainer.Trainer`); the
+# import hook's patch on keras 3.15.x imports it under the same name.
 Trainer = TinygradTrainer

@@ -6,7 +6,7 @@ from typing import Dict, List, Optional, Tuple
 from tinygrad.codegen import to_program
 from tinygrad.device import Buffer, Device
 from tinygrad.dtype import AddrSpace, DType, dtypes
-from tinygrad.engine.jit import TinyJit
+from tinygrad.engine.jit import CapturedJit, TinyJit
 from tinygrad.helpers import Context, prod, to_mv
 from tinygrad.nn.state import get_state_dict
 from tinygrad.tensor import Tensor
@@ -392,6 +392,22 @@ export default {model_name};
 
 
 def export_model(model, target: str, *inputs, model_name: Optional[str] = "model", stream_weights=False):
+    if not hasattr(CapturedJit, "linear"):
+        # keras-tinygrad addition, not upstream's. This file is the v0.14.0
+        # exporter; tinygrad master past that tag still calls itself 0.14.0,
+        # so the package pin lets it in. Probed at 840de9fea (2026-12-14):
+        # the capture keeps `_linear` / `_linked` instead of `.linear`,
+        # `NUM_CPU_THREADS` is gone (the first thing to fail here was a bare
+        # KeyError on it), and the NULL device submits a whole capture as ONE
+        # `hcq_submit` program — a NULL:WGSL trace holds no per-kernel CALLs
+        # for compile_net to walk. Upstream's own exporter at that commit
+        # does not cover NULL either. A port belongs with the next tinygrad
+        # release, not with a moving master.
+        raise NotImplementedError(
+            "keras_tinygrad's WebGPU exporter follows tinygrad 0.14.0 internals and the installed "
+            "tinygrad is newer than that release (its JIT capture has no `.linear`). "
+            "Export with `tinygrad==0.14.0`; training is unaffected."
+        )
     assert Device.DEFAULT in EXPORT_SUPPORTED_DEVICE, f"only {', '.join(EXPORT_SUPPORTED_DEVICE)} are supported"
 
     # NOTE: NUM_CPU_THREADS=1, since export does not support threading

@@ -76,3 +76,25 @@ Invariant 1 says the numpy backend is the semantic reference — option A
 knowingly deviates from the reference's *observed* behavior on the grounds
 that Keras' own promotion table (and the reference's own conversion path)
 contradict it. That deviation-with-a-named-reason is the owner's call.
+
+## Addendum (2026-12-20): keras 3.16 made the policy explicit
+
+keras 3.16 has `keras.config.x64_mode()`. `"off"` — the default on jax,
+numpy and torch, and the only mode keras accepts on a backend outside its
+own list (`set_x64_mode("explicit_x64")` raises on tinygrad) — caps every
+op result at 32 bits: its `result_type` maps a 64-bit dtype to the 32-bit
+counterpart first, and the numpy backend's `convert_to_tensor` runs every
+array through it. So on 3.16 the row of the table above that this backend
+kept differently is gone on both sides:
+
+| Path (keras 3.16, `x64_mode() == "off"`) | Result dtype |
+|---|---|
+| numpy backend, `convert_to_tensor(x, "float64")` then an op | **float32** |
+| tinygrad backend, the same | **float32** (was float64 through 3.15) |
+
+`core.convert_to_tensor` narrows an existing float64 / int64 / uint64
+Tensor when no dtype is asked for and the mode is `"off"`. keras' new
+per-op tests (`test_input_dtypes_*`, 16 of them on this) compare the
+output dtype against JAX in the same mode. On keras 3.15 nothing changes:
+an explicit float64 chain stays float64. A 64-bit tensor still EXISTS on
+3.16 where it is created by name; it is the next op that narrows it.

@@ -1,10 +1,11 @@
 """Receipts for ops keras 3.15.x's own suite cannot referee.
 
-`copysign`, `float_power`, `cov` (numpy), `lgamma`, `gammainc` (math) are
-keras MASTER ops (3.16-dev) — the pinned 3.15.1 tree has no tests for
-them, so the master test cases are carried here, against the same numpy /
-scipy references, until the pin moves. Also the `MissingOpError` contract
-keras master relies on (`hasattr(backend.ops.numpy, "x")` probes).
+`copysign`, `float_power`, `cov` (numpy), `lgamma`, `gammainc` (math)
+arrived with keras 3.16 — the 3.15.1 tree has no tests for them, so the
+3.16 test cases are carried here, against the same numpy / scipy
+references, for as long as 3.15.x is inside the pin (on 3.16 keras' own
+suite referees them too). Also the `MissingOpError` contract keras >= 3.16
+relies on (`hasattr(backend.ops.numpy, "x")` probes).
 
 One subprocess (a Keras process is locked to one backend at import) runs
 every check and reports per-check results; each test reads its own.

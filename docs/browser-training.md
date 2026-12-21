@@ -31,7 +31,7 @@ keras 3.15.1 + tinygrad 0.14 + editable keras_tinygrad):
 
 ```sh
 cd js/demo && python m0.py export build/out   # NULL:WGSL trace -> runner + weights
-cd js/demo && CC=~/.local/bin/zigcc python m0.py cpu   # numeric proof: loss -> 0, acc 1.00
+cd js/demo && CC=$PWD/../../scripts/zigcc python m0.py cpu   # numeric proof: loss -> 0, acc 1.00
 make e2e                                 # trains in headless Chromium (bun + playwright chromium), five asserted flows
 ```
 

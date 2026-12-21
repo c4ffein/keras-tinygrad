@@ -4,7 +4,7 @@ Living reference — each file states how something works today and is kept
 current in the diff that changes it:
 
 - `architecture.md` — module boundaries, state ownership, the twelve invariants.
-- `how-it-works.md` — the import hook: how stock keras gets a backend without a fork.
+- `how-it-works.md` — how stock keras gets a backend without a fork: loaded by name on keras 3.16, the import hook on 3.15.
 - `device-rng.md` — on-device RNG for dropout and what it means for reproducibility.
 - `float64-promotion.md` — the 64→32 promotion policy and the fuzzer's tolerance rule.
 - `complex-support.md` — complex-lite interop: what works, what raises.

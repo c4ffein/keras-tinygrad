@@ -43,6 +43,7 @@ from keras_tinygrad.src.ops.core import convert_to_tensor
 from keras_tinygrad.src.ops.core import in_custom_gradient_tape
 from keras_tinygrad.src.ops.core import to_keras_dtype
 from keras_tinygrad.src.ops.numpy import _float
+from keras_tinygrad.src.ops.numpy import _nan_mask
 
 _F64 = dtypes.float64
 # Machine epsilons keyed by keras float dtype (used for default svd cutoffs).
@@ -344,7 +345,7 @@ def cholesky(a, upper=False):
     # diagonal produces NaN). It reads a side graph built from the detached
     # input: reading the returned factor itself would zero its gradient.
     if _host_checks_enabled():
-        if bool(_cholesky_factor(a64.detach()).isnan().any().item()):
+        if bool(_nan_mask(_cholesky_factor(a64.detach())).any().item()):
             raise ValueError(
                 "Cholesky decomposition failed: the input may not be "
                 "positive definite."

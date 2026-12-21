@@ -5,8 +5,9 @@ in the backend sources (`src/keras_tinygrad/src/`, the pluggable-backend
 package shape: `ops/{core,image,linalg,math,nn,numpy}.py` + `random`, `rnn`,
 `trainer`, `layer`, `export`). It stays at module altitude: no function
 signatures, no line numbers, only contracts and invariants that survive
-refactors. The import-hook mechanism that grafts these modules onto stock
-Keras is covered by `docs/how-it-works.md`, not here.
+refactors. How these modules get into Keras — loaded by name on keras >=
+3.16, grafted on by the import hook on 3.15.x — is covered by
+`docs/how-it-works.md`, not here.
 
 **Maintenance rule:** update this file in the same diff whenever a *boundary*
 moves (a module changes owner, a monkeypatch is added or removed, a keras-core
@@ -18,14 +19,14 @@ this file is wrong, that's a bug in the diff that made it wrong.
 
 ```mermaid
 flowchart TD
-    A["keras.ops.* / layer call"] --> B["keras.src.backend dispatch<br/>(elif chains + DynamicBackend,<br/>patched in by the import hook)"]
+    A["keras.ops.* / layer call"] --> B["keras.src.backend dispatch<br/>(by name on keras >= 3.16;<br/>patched in by the import hook on 3.15.x)"]
     B --> C["backend fn (numpy / nn / math /<br/>linalg / image / rnn / random)"]
     C --> D["convert_to_tensor (core)<br/>copy-on-convert, dtype table,<br/>shape-() scalars"]
     D --> E["tinygrad Tensor graph — LAZY<br/>pure Tensor ops, no numpy<br/>in any differentiable path"]
     E --> F{realize points}
     F --> G["Variable assign:<br/>detach().realize()"]
     F --> H["convert_to_numpy:<br/>terminal reads, per predict batch"]
-    F --> J["core.host_read (eager only):<br/>read + restore every other<br/>tensor's graph, gradient-safe"]
+    F --> J["core.host_read (eager only):<br/>under the trainer's tape, read +<br/>restore every other tensor's graph<br/>(gradient-safe); a plain read outside"]
     F --> I["linalg host checks (eager only):<br/>read a SIDE graph of the detached input"]
     T["trainer: forward under<br/>custom-gradient tape"] --> E
     E --> L["loss.gradient(*weights)<br/>(+ VJP composition around<br/>recorded custom blocks)"]
@@ -42,7 +43,9 @@ numpy round-trips) and to make every exit from it explicit.
   the bidirectional Keras↔tinygrad dtype tables, `DType.__str__` (Keras
   spellings; `__repr__` stays tinygrad's), scan/loop/cond/scatter/slice
   primitives, `compute_output_spec`, the custom-gradient tape +
-  `compute_gradients` (hand-composed VJPs over `Tensor.gradient`), and the
+  `compute_gradients` (hand-composed VJPs over `Tensor.gradient`), `grad`
+  (`keras.ops.grad`, keras >= 3.16: `compute_gradients` w.r.t. detached
+  leaves, under its own tape), and the
   complex-lite `ComplexTensor` wrapper (a `.real`/`.imag` float32-Tensor
   pair whose `.dtype` is the plain string `"complex64"`; stateless values,
   no new owned state).
@@ -85,7 +88,8 @@ numpy round-trips) and to make every exit from it explicit.
 - **trainer** — numpy-backend data plumbing (plain `EpochIterator`, numpy
   batches converted per step) + torch-backend gradient shape, expressed as
   tinygrad's explicit `loss.gradient(*tensors)`; no zero_grad bookkeeping,
-  gradients are pure outputs applied by Keras' backend-agnostic
+  gradients are pure outputs, realized together with the loss in one
+  schedule and then applied by Keras' backend-agnostic
   `optimizer.apply`. Forward runs under the custom-gradient tape so
   quantized layers' backward functions are honored; with no blocks the step
   is exactly `loss.gradient`. `predict` converts to numpy per batch.
@@ -110,43 +114,51 @@ numpy round-trips) and to make every exit from it explicit.
 
 ### keras-core touchpoints — THE contract surface
 
-Stock Keras has no backend plugin API; the backend exists inside keras-core
-at exactly **six touchpoints** (this is what the packaging hook patches — see
+The backend exists inside keras-core at exactly **six touchpoints**. They
+are the same six on both keras lines; what differs is who wires them (see
 how-it-works.md for *how*):
 
-1. `keras.src.backend` — the backend-loader `elif` chain (star-import +
-   `BackendVariable`).
-2. `keras.src.models.model` — the per-backend `Trainer` dispatch.
-3. `keras.src.layers.layer` — the per-backend `Layer` mixin dispatch.
-4. `keras.src.export.saved_model` — the `ExportArchive` dispatch (imported
-   unconditionally, so its `raise` is load-bearing).
-5. `keras.src.backend.common.variables` — `standardize_dtype` (tinygrad
-   `DType.name` spellings are not Keras dtype names; mapped through core's
-   table).
-6. `keras.src.utils.backend_utils` — `DynamicBackend`'s per-backend branch.
+| touchpoint | keras 3.15.x — the import hook patches | keras >= 3.16 — keras reads by name |
+|---|---|---|
+| `keras.src.backend` — the ops/Variable namespace | the backend-loader `elif` chain (star-import + `BackendVariable`) | `keras_tinygrad.src`, every name in its `__all__` |
+| `keras.src.models.model` — the `Trainer` base of `Model` | the per-backend `Trainer` dispatch | `keras_tinygrad.src.trainer.Trainer` |
+| `keras.src.layers.layer` — the `Layer` mixin | the per-backend mixin dispatch | `keras_tinygrad.src.layer.BackendLayer` |
+| `keras.src.export.saved_model` — the export archive (imported unconditionally) | the `ExportArchive` dispatch, whose `raise` is load-bearing | `keras_tinygrad.src.export.SavedModelExportArchive` |
+| `standardize_dtype` — tinygrad `DType.name` spellings are not Keras dtype names | a shim in `keras.src.backend.common.variables`, mapping through core's table | no hook exists: core registers every tinygrad `DType` in keras' `PYTHON_DTYPES_MAP`, the first lookup that function makes (invariant 6) |
+| `keras.src.utils.backend_utils` — `DynamicBackend` | its per-backend branch | `keras_tinygrad.src`, by name |
 
-The six touchpoints have a second consumer besides the loader: keras'
-`pluggable_backend` branch resolves the backend by NAME as
-`keras_tinygrad.src` and reads `trainer.Trainer` / `layer.BackendLayer` /
-`export.SavedModelExportArchive` (the last two optional; all aliased in
-the backend sources next to the `Tinygrad*` names), and the older
-plugin-backends PoC (docs/history/upstream/keras-plugin-poc-2026-08-10.md) an entry-point
-protocol (`keras.backends` group, `layer.Layer` / `export.ExportArchive`
-/ `standardize_dtype_hook`). The loader's six patches import that same
-`keras_tinygrad.src` package, so stock keras and the branch share one
-backend with no alias. On a keras with native plugin support the packaged
-hook detects `backend/plugins.py` and stands down (`__init__.py`'s
-filesystem probe, or `KERAS_TINYGRAD_NO_HOOK=1` for the branch); on stock
-keras the entry point is inert and the hook patches as described below.
+The shape keras reads differs too, and `src/__init__.py` exports one or the
+other by what the installed keras is: 3.16 gets `ops` (the subpackage,
+with the core functions flat on it), `random` and `rnn` as modules, the
+flags (`SUPPORTS_GRADIENT` among them) and nothing else — an `__all__`
+equal to the in-tree backends', because every name in it lands in
+`keras.src.backend`, where a flat `numpy` would shadow keras' own numpy
+backend package; 3.15.x gets the flat names (`backend.numpy.x`,
+`backend.rnn(...)`, `backend.convert_to_tensor`). The class aliases
+(`Trainer`, `BackendLayer`, `SavedModelExportArchive`) sit in the backend
+sources next to the `Tinygrad*` names. The older plugin-backends PoC
+(docs/history/upstream/keras-plugin-poc-2026-08-10.md) read an entry-point
+protocol instead (`keras.backends` group, `layer.Layer` /
+`export.ExportArchive` / `standardize_dtype_hook`); those names are still
+exported and nothing in a released keras reads them.
+
+The package's `__init__.py` picks the line with a filesystem probe (does
+`keras/src/backend/config.py` define `backend_is_pluggable`): on 3.16 no
+hook is installed and `KERAS_ALLOW_UNOFFICIAL_BACKEND` defaults to `1`; on
+3.15.x the hook patches as described in how-it-works.md.
 
 **The rule:** these six ARE the contract between the backend and keras-core.
 Any change that adds a keras-core touchpoint must add the matching anchor to
 the package loader's patch table (`_loader.py`'s `_PATCHES`) in the same
-change — a touchpoint that exists only in a hand-patched keras tree is
-invisible to every user of the packaged hook. `scripts/sync_vendor.py
---self-check` guards anchor drift against installed stock Keras (the
-unpatched state); the referee (`scripts/referee.sh`) runs Keras' tests
-through the hook itself, so a missing anchor fails there too.
+change, for as long as 3.15.x is inside the pin — a touchpoint that exists
+only in a hand-patched keras tree is invisible to every user of the
+packaged hook. `scripts/sync_vendor.py --self-check` guards anchor drift
+against installed keras 3.15.x (the unpatched state); the referee
+(`scripts/referee.sh`) runs Keras' tests through whichever way in the tag
+has, so a missing anchor or a missing 3.16 name fails there too. On 3.16
+the contract is keras-internal and unversioned: it moved between 3.15 and
+3.16, nothing checks it at import, and only the referee on the new tag
+says whether a keras release still fits.
 
 ### The tensor boundary (core)
 
@@ -158,8 +170,25 @@ through the hook itself, so a missing anchor fails there too.
   copy, the first post-fit predict computes on clobbered memory).
 - Scalars are shape `()`, never tinygrad's default `(1,)` wrap — metric
   variables are real scalars on every backend.
-- `convert_to_numpy` is the terminal exit; float8 tensors are re-quantized
-  through `ml_dtypes` so callers see the same array dtype as other backends.
+- **64-bit dtypes follow the installed keras.** keras >= 3.16 has
+  `keras.config.x64_mode()`; under `"off"` (the default everywhere but
+  tensorflow, and the only mode keras allows a backend outside its own
+  list) an op computes a 64-bit input in its 32-bit counterpart, as JAX
+  with x64 disabled. keras' numpy backend gets there through its
+  `convert_to_tensor`, so this one does the same: a 64-bit Tensor exists
+  where the dtype was asked for by name (`ones(dtype="int64")`, `cast`),
+  and `convert_to_tensor(x)` without a dtype — the first thing nearly
+  every op does — narrows it. On keras 3.15, which has no such mode, an
+  existing 64-bit Tensor stays 64-bit (`docs/float64-promotion.md`).
+- **Two image ops follow the numpy reference of the installed keras**,
+  which changed meaning between the lines (`core.KERAS_GE_316`):
+  `gaussian_blur` reads `kernel_size` / `sigma` as (height, width) and
+  standardizes `data_format` on 3.16, as (width, height) with a raw
+  `data_format` on 3.15. Nothing else in the sources branches on the keras
+  version outside `src/__init__.py`'s export shape.
+- `convert_to_numpy` is the terminal exit; bfloat16 and float8 tensors are
+  re-quantized through `ml_dtypes` so callers see the same array dtype as
+  other backends.
 - Variables **realize on assign** (detached concrete buffers), which bounds
   lazy-graph growth across training steps; the other deliberate realize
   points are per-batch predict conversion and linalg's eager-only host
@@ -172,8 +201,10 @@ tinygrad has no custom-VJP hook, but `Tensor.gradient` takes explicit seeds.
 `custom_gradient` blocks detach their output (cutting autograd through the
 block internals) and record `(args, proxy, grad_fn)` on the thread-local
 tape; `compute_gradients` walks blocks in reverse creation order, composing
-VJPs by hand with torch-backend calling conventions. The trainer is the only
-tape opener; symbolic build / predict / evaluate see passthrough behavior.
+VJPs by hand with torch-backend calling conventions. Two tape openers: the
+trainer, around the forward of a train step, and `core.grad`
+(`keras.ops.grad`), around the function it differentiates; symbolic build /
+predict / evaluate see passthrough behavior.
 
 ## Invariants (the short list)
 
@@ -203,6 +234,10 @@ tape opener; symbolic build / predict / evaluate see passthrough behavior.
    (`__add__` … `__ne__`, `__matmul__`) which answer `NotImplemented` for
    a `KerasVariable` operand only, so `tensor + variable` reaches the
    Variable's reflected op instead of tinygrad's "Could not infer dtype".
+   One table in keras-core is written to as well: every tinygrad `DType`
+   is added to `keras.src.backend.common.dtypes.PYTHON_DTYPES_MAP` under
+   its Keras name (`setdefault`, tinygrad objects as keys only) — keras
+   3.16 gives a backend no other way into `standardize_dtype`.
    All are interop shims that add missing behavior, with one named
    exception: `Tensor.__bool__`
    deliberately REPLACES tinygrad's always-raising implementation
@@ -228,7 +263,11 @@ tape opener; symbolic build / predict / evaluate see passthrough behavior.
     returns.** tinygrad (0.13 and 0.14, re-probed) replaces a realized tensor's graph with its
     buffer and `Tensor.gradient` then returns ZEROS upstream of it, without
     an error; a host read (`.item()`, `convert_to_numpy`) does the same to
-    every `.contiguous()` node upstream of the value it reads. Loops bound
+    every `.contiguous()` node upstream of the value it reads. (tinygrad
+    master, probed at 840de9f on 2026-12-14: the explicit realize still
+    does, the host read no longer — the `mechanism` canary in
+    `tests/test_host_reads.py` is red there, which is its job; `host_read`
+    goes when the pin reaches a release with that behavior.) Loops bound
     their kernels with `contiguous().contiguous_backward()`; a host-side
     validity check reads a side graph rebuilt from the detached input and
     is skipped under the trainer's tape (`core.in_custom_gradient_tape`).
@@ -236,23 +275,41 @@ tape opener; symbolic build / predict / evaluate see passthrough behavior.
     counts in `nonzero`/`bincount`, tensor-valued shape arguments in
     `split`/`repeat`/`roll`/`pad`/`full`/`arange`/`eye`/`quantile`, the
     `__bool__`/`__float__`/`__int__`/`__array__` dunders, `_index_int`) go
-    through `core.host_read`: the read realizes, then every other live
-    tensor's graph is restored, so the value is what it was and no
-    `.contiguous()` node shared with the loss stays materialized.
-    Detaching the read does not achieve this (same UOp objects).
+    through `core.host_read`: under the trainer's tape (the forward of a
+    train step) the read realizes, then every other live tensor's graph
+    is restored, so the value is what it was and no `.contiguous()` node
+    shared with the loss stays materialized. Detaching the read does not
+    achieve this (same UOp objects). OUTSIDE the tape `host_read` is a
+    plain read (since 2026-12-14): the restore drops what the read
+    computed, so every read re-executed its whole upstream — quadratic
+    wherever an op reads repeatedly while the graph grows (keras'
+    `Equalization`, 27 reads per call: three chained cost 4276 kernels
+    against 621; keras' own `test_random_augment_randomness` went from
+    171 s to the referee's 900 s timeout between 2026-09-28 and that
+    day, unnoticed because no full referee ran in between). Nothing the
+    backend owns differentiates outside a train step; raw-tinygrad code
+    that does gets tinygrad's own read semantics unless it opens
+    `core.custom_gradient_tape()` around its forward.
     `convert_to_numpy` remains the one terminal read (predict / evaluate /
     metrics, after the gradient). Where a lazy graph is not affordable the
     op says so: a Jacobi iteration past `linalg._JACOBI_LAZY_ROUNDS`
     realizes per round, carries no gradient, and RAISES inside a train
     step. **The trainer builds the gradient graph BEFORE any realize of
-    the step** (`compute_gradients` first, then the loss tracker's
-    `update_state`, then `optimizer.apply`): a realize swaps every
+    the step** (`compute_gradients` first, then ONE `Tensor.realize` of
+    the loss and every gradient, then the loss tracker's `update_state`,
+    then `optimizer.apply`): a realize swaps every
     `.contiguous()` node it materializes for its buffer, so a tracker
     update that ran first zeroed the gradient upstream of any forward
     barrier — every rnn `_cut`, `log1p`'s compensated form, a linalg loop
     (found 2026-09-28: Embedding+LSTM weights did not move while the
     Dense head trained). A built graph is immune. Receipt:
-    `test_train_step_gradients_survive_forward_barriers`.
+    `test_train_step_gradients_survive_forward_barriers`. The single
+    realize is a cost rule, not a correctness one: left lazy, the tracker
+    update and every variable assign realize alone and each re-executes
+    the backward stretch it shares with the others (LSTM(32) over 10
+    steps: 299 kernels per eager step, 105 with it; 761 on tinygrad
+    master, which recomputes a shared `.contiguous()` node per consumer).
+    Receipt: the kernel bound in `test_lstm_eager_train_step_is_bounded`.
     Receipts: `tests/test_backend_regressions.py`
     (`test_linalg_gradients_are_not_silently_zero`) and
     `tests/test_host_reads.py`, whose `mechanism` entry asserts that a raw
@@ -290,10 +347,12 @@ tape opener; symbolic build / predict / evaluate see passthrough behavior.
   match other backends' array dtype.
 - **A host read in the middle of a forward pass zeroes gradients upstream
   of it** (the mechanism of invariant 12). The backend's own reads are
-  covered since 2026-09-28 (`core.host_read`, 22 sites that gave WRONG
-  gradients before — not zero: the factors that did not pass through the
-  materialized node survived); what remains is code the backend does not
-  own: a custom layer calling `.item()` /
+  covered since 2026-09-28 inside a train step (`core.host_read` under
+  the trainer's tape, 22 sites that gave WRONG gradients before — not
+  zero: the factors that did not pass through the materialized node
+  survived); what remains is a keras op with a host read called from
+  raw-tinygrad code that differentiates without opening the tape, and
+  code the backend does not own: a custom layer calling `.item()` /
   `convert_to_numpy` on an intermediate, or an eager linalg host check
   (cholesky's non-PD raise, `eig`'s symmetry gate, the Jacobi convergence
   warning) whose INPUT comes out of a caller graph holding `.contiguous()`
@@ -321,7 +380,20 @@ tape opener; symbolic build / predict / evaluate see passthrough behavior.
   `scripts/referee.sh`) because of that incident: a runaway graph is a red
   test, not a dead machine.
 - linalg computes internally in float64 regardless of input dtype; fine on
-  CPU, a cost on accelerators.
+  CPU, a cost on accelerators, and unavailable on a device without
+  float64 (WebGPU). Float `floor_divide` / `mod` take the quotient in
+  float64 too, for the floor of the EXACT quotient (tinygrad has no exact
+  `fmod`) — but only where the device's renderer has float64
+  (`numpy._device_has_float64`). Where it has not, float32 keeps the floor
+  of the rounded quotient, so the same model can answer `4.2 // 1.4`
+  with 2 on CPU and 3 in an exported WebGPU step: a device-dependent
+  result, chosen over an export that fails. An integer-exact version that
+  would be the same everywhere is possible and not written. `power` with
+  a 16-bit float result computes in float32.
+- `top_k` on floats sorts an integer key built from the bit pattern
+  (`math._descending_order_key`), not the values: tinygrad's sort is a
+  network of maximum / minimum, which lose a NaN, and numpy ranks NaN
+  highest. The values are gathered back from the input.
 - `scatter_update` applies updates one masked `where` at a time to preserve
   numpy's duplicate-index ordering — O(updates) graph depth.
 - `scatter` is built as a one-hot matmul; the one-hot exists only
@@ -332,8 +404,35 @@ tape opener; symbolic build / predict / evaluate see passthrough behavior.
 - Quantized training pays twice: `compute_gradients` composes VJPs in
   O(blocks²) lazy-graph builds, and a non-empty custom-gradient tape gates
   the train-step JIT off — the slowest configuration on both axes at once.
-- The zig-cc shim (README/CONTRIBUTING) is a box workaround for clang-less
-  machines, not a product feature of the backend.
+- The zig-cc shim (`scripts/zigcc`, README/CONTRIBUTING) is a workaround
+  for clang-less machines, not a product feature of the backend.
+- **tinygrad rewrites float algebra as if it were exact**, and the backend
+  inherits what it does not catch. On 0.14.0: `x / x` is 1, `x - x` is 0
+  and `0 * x` is 0 whatever `x` holds (0/0, inf - inf and 0 * inf are not
+  NaN), and a comparison of a constant expression with itself folds as an
+  integer one would (so `x != x` is False on a NaN constant). On 0.14.0
+  and master alike: `a <= b` is `not (a > b)`, true as soon as either side
+  is NaN, where numpy says false; `sign(nan)` is 1; `maximum` / `minimum`
+  inside `sort` drop a NaN. Caught:
+  - every NaN test in the sources reads the bit pattern
+    (`numpy._nan_mask`); nothing calls tinygrad's `isnan` or writes
+    `x != x` on a Tensor;
+  - `less_equal` / `greater_equal` are spelled `strict | equal` on floats,
+    and the op bodies were audited for their own `<=` / `>=` on 2026-12-20:
+    `sparse_plus`, `sparse_sigmoid`, `histogram` and `gammainc` returned a
+    finite answer for a NaN input and are fixed; the ones left compare
+    integers, are masked by an `isfinite`, or sit next to an expression
+    that carries the NaN through;
+  - `divide(x, x)` on one and the same tensor answers NaN where x is 0,
+    infinite or NaN.
+  NOT caught: the three 0.14.0 rewrites anywhere the rewriter finds them
+  on its own, across op boundaries — `ops.subtract(x, x)`, `0 * inf`, a
+  numerator it can prove to be zero over a zero denominator. They are
+  right on master. Two keras 3.16 tests see it (`test_nanvar` /
+  `test_nanstd` with keras' backend-agnostic implementation, `axis=()`:
+  0/0 comes back 0); guarding every division for it was weighed and left
+  out — it would put a three-way select behind each `divide` in every
+  model for a release that is already fixed upstream.
 - **The backend is declared NOT thread-safe** (`IS_THREAD_SAFE = False`,
   next to the `SUPPORTS_*` flags). Keras then runs callback hooks inline
   instead of on a thread pool, so every host read happens on the thread

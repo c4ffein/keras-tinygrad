@@ -25,7 +25,7 @@ classifiers = [
 ]
 
 dependencies = [
-    "keras>=3.15,<3.16",
+    "keras>=3.15,<3.17",
     # Upper-bounded like keras: the trainer's JIT safety story is built on
     # tinygrad internals (JitError-on-capture semantics, loss.gradient API,
     # what `.contiguous().realize()` turns a CONST into); tinygrad is
@@ -41,12 +41,11 @@ dependencies = [
 Repository = "https://github.com/c4ffein/keras-tinygrad"
 Issues = "https://github.com/c4ffein/keras-tinygrad/issues"
 
-# If the installed keras supports backend plugins natively (the
-# `keras.backends` entry-point group resolved by keras/src/backend/plugins.py
-# — today only the plugin-backends fork; keras' own pluggable_backend branch
-# resolves `keras_<name>.src` by NAME instead, no entry point needed), keras
-# discovers the backend through this entry point and the import hook stands
-# down entirely (see __init__.py). On stock keras the entry point is inert.
+# Inert on every released keras: keras >= 3.16 resolves `keras_<name>.src`
+# by NAME, no entry point involved. The `keras.backends` group is read only
+# by the plugin-backends fork this package was first piloted on
+# (keras/src/backend/plugins.py there; docs/history/upstream/), where the
+# import hook stands down the same way (see __init__.py).
 [project.entry-points."keras.backends"]
 tinygrad = "keras_tinygrad.src"
 

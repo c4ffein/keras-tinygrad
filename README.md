@@ -11,16 +11,15 @@ It may still be useful to you, and will be updated as
 A [tinygrad](https://github.com/tinygrad/tinygrad) backend for stock Keras 3.
 No fork, no vendored Keras — installs next to the stock PyPI wheel:
 `pip install keras-tinygrad` / `uv pip install keras-tinygrad`.
+Keras 3.16 loads it by name, through the pluggable-backend mechanism that
+release shipped; on Keras 3.15 an import hook gets it in. Both lines are
+supported and referee-verified — see "Status" below.
 Every release is certified by a public workflow that installs the package
 **from PyPI** — no repo checkout — and trains with it:
 [pypi-verify](https://github.com/c4ffein/keras-tinygrad/actions/workflows/pypi-verify.yml).
 
-Also runs plugin-style on Keras' in-development
-[pluggable-backend branch](https://github.com/keras-team/keras/tree/pluggable_backend)
-with zero patches (see the [pilot report](https://github.com/c4ffein/keras-tinygrad/blob/main/docs/history/upstream/pluggable-branch-pilot.md)).
-
 ```python
-import keras_tinygrad  # must come first: installs the import hook
+import keras_tinygrad  # must come first: it selects the backend
 
 import keras  # KERAS_BACKEND=tinygrad
 import numpy as np
@@ -52,26 +51,35 @@ Release notes: [CHANGELOG.md](https://github.com/c4ffein/keras-tinygrad/blob/mai
 New here? Start with **[TUTORIAL.md](https://github.com/c4ffein/keras-tinygrad/blob/main/TUTORIAL.md)** — every code block on
 that page is executed by CI, so it cannot rot.
 
-Works against the stock PyPI `keras` wheel (3.15.x — 3.15.1 is the version
-of record: the full test tally below, the loader test suite and the
-executable tutorial, training included, all run against it; 3.15.0's
-patch anchors are verified by the loader suite) and `tinygrad` 0.14; the
-dependency pin says the same thing (`keras>=3.15,<3.16`). On any other Keras version
-the import fails loudly at the anchor check — see below.
+Works against the stock PyPI `keras` wheel, 3.15.x and 3.16.x, and
+`tinygrad` 0.14; the dependency pin says the same thing
+(`keras>=3.15,<3.17`). 3.15.1 and 3.16.0 are the versions of record: the
+full test tallies below, this repo's own test suite and the executable
+tutorial, training included, run against both (3.15.0's patch anchors are
+verified by the loader suite). Any other Keras version warns at import.
 The only rule: `import keras_tinygrad` **before** `import keras` (importing it
-also defaults `KERAS_BACKEND=tinygrad`; an explicit setting always wins). If
-Keras was already imported, you get a `RuntimeError` — never a half-patched
-install.
+also defaults `KERAS_BACKEND=tinygrad`; an explicit setting always wins). On
+Keras 3.15, if Keras was already imported you get a `RuntimeError` — never
+a half-patched install.
 
 ## How it can be a backend without a fork
 
-Keras 3 has no backend plugin hook. This package installs a
+**Keras 3.16** loads a backend it does not ship as the package
+`keras_<name>`, and this package has that layout (the same as
+`keras-openvino` / `keras-mlx`): `KERAS_BACKEND=tinygrad` resolves to
+`keras_tinygrad.src`, nothing is patched, no hook is installed. Keras asks
+for `KERAS_ALLOW_UNOFFICIAL_BACKEND=1` because `tinygrad` is not on its own
+list; `import keras_tinygrad` sets it (and `KERAS_BACKEND`) when unset, and
+with both set by hand `import keras` alone is enough.
+
+**Keras 3.15** has no backend plugin hook. There this package installs a
 `sys.meta_path` finder that surgically patches the six Keras modules that
-hardcode backend dispatch, pointing them at the plain `keras_tinygrad.src`
-package — the same module Keras' pluggable-backend branch resolves for
-`KERAS_BACKEND=tinygrad`, in the same layout as `keras-openvino` / `keras-mlx`. Each patch is an exact-string anchor that must match **exactly
+hardcode backend dispatch, pointing them at the same `keras_tinygrad.src`
+package. Each patch is an exact-string anchor that must match **exactly
 once** — on an unsupported Keras version the import fails loudly with a
-version-mismatch error instead of guessing. Details in
+version-mismatch error instead of guessing.
+
+One source tree serves both. Details in
 [docs/how-it-works.md](https://github.com/c4ffein/keras-tinygrad/blob/main/docs/how-it-works.md).
 
 ## Status
@@ -81,7 +89,7 @@ version-mismatch error instead of guessing. Details in
 5 failed / 215 skipped (99.7%).** (Tally of 2026-08-30 on the keras
 **v3.15.1** tag tree, produced by `make referee` — `scripts/referee.sh`
 clones the pinned tag itself, python 3.12 + tensorflow for collection, and
-compares the failed set to `scripts/referee-baseline.txt`. Earlier tallies
+compares the failed set to `scripts/referee-baseline-3.15.txt`. Earlier tallies
 — 1,989 passed on a July keras master snapshot, first run 2026-08-03,
 re-verified 2026-08-27 and 2026-08-30 — had the same 5 failures; the one
 fewer test is the tree, not a regression.) All 5 failures are individually
@@ -93,6 +101,26 @@ tinygrad item), 1× AutoContrast (FMA-contraction residual 1.9e-06 vs atol
 finite-difference gradient checks via `make fuzz-grad`): green; the one
 former flag was the documented keras 64→32 promotion policy
 (`docs/float64-promotion.md`).
+
+**On the keras v3.16.0 tag: 2,316 passed / 4 failed / 227 skipped
+(99.8%)** (2026-12-21, `make referee KERAS=3.16.0`, baseline
+`scripts/referee-baseline-3.16.txt`). The 4: the same 2× RandomCrop and 1×
+AutoContrast, and `RandAugment`'s randomness test, which tinygrad 0.14.0
+cannot finish — Keras 3.16's `Equalization` builds its histogram as a
+256-step lazy loop, `RandAugment` chains several, and that tinygrad
+release cannot schedule the result in bounded time or memory (tinygrad
+master can). The referee runs that one test in a process of its own under
+a hard limit and counts it failed. The two float8 tests pass on 3.16.
+
+Keras' ops suites (`numpy`, `linalg`, `math`, `image`, `nn`, `core`),
+which are not part of the layers tree: 3 failed / 6,707 passed / 751 skipped on v3.15.1 and
+5 failed / 9,167 passed / 807 skipped on v3.16.0. Failing on both: `unique` and `vectorize` (the
+stubs under "Known gaps"). On 3.15.1 only: `test_cross`, a test Keras
+fixed in 3.16. On 3.16.0 only: one complex-number `std` test (complex
+arithmetic is out of scope and raises) and `nanvar` / `nanstd` at
+`axis=()` in Keras' test-only backend-agnostic mode, where tinygrad 0.14.0
+folds 0/0 to 0 (correct on tinygrad master; the backend's own `nanvar` /
+`nanstd` pass).
 <!-- /TALLY -->
 
 Verified against Keras' own test suite, per-op:
@@ -118,6 +146,8 @@ Verified against Keras' own test suite, per-op:
   the train step keep reference behavior
   ([docs/device-rng.md](https://github.com/c4ffein/keras-tinygrad/blob/main/docs/device-rng.md);
   `KERAS_TINYGRAD_DEVICE_RNG=0` restores the reference behavior).
+
+The per-suite matrix is the keras v3.15.1 one.
 
 <!-- SUPPORT_MATRIX -->
 | Suite | ✅ passed | ❌ failed | skipped | coverage |
@@ -162,7 +192,8 @@ cores with the same init and data, and checks the per-step losses agree
 before it prints a number. The latest results file is in
 [bench/results/](https://github.com/c4ffein/keras-tinygrad/tree/main/bench/results);
 on the one box measured so far (CPU only), tinygrad's steady train step
-is an order of magnitude behind the other backends and its first step is
+is 4 to 7 times behind the other backends on the MLP and the CNN, about
+two orders of magnitude behind on the LSTM, and its first step is
 compile-bound. No GPU run of record exists yet.
 
 ### Known gaps
@@ -200,10 +231,16 @@ dropout layers proven in the browser) and the roadmap:
 
 ## No clang? Use zig
 
-tinygrad's CPU jit shells out to `clang`. On boxes without it, the
-`ziglang` PyPI wheel works as a drop-in: a small shim script translates the
-target triple to zig's spelling, adds `-g0`, and execs `zig cc`. Point
-tinygrad's `CC` at the shim and CPU jit works with zero system packages.
+tinygrad's CPU device renders C and shells out to `clang`, with
+clang-only flags (a system `gcc` cannot stand in). On boxes without it, the
+`ziglang` PyPI wheel works as a drop-in — `zig cc` is a clang — with zero
+system packages and no root. The adapter is
+[scripts/zigcc](https://github.com/c4ffein/keras-tinygrad/blob/main/scripts/zigcc),
+twenty lines of shell: it respells the target triple the way zig wants it,
+adds `-g0`, and execs `zig cc`. In a checkout, `scripts/zigcc --install`
+puts the wheel in `.zig/` and the Makefile points `CC` at the shim by
+itself when no `clang` is on `PATH`; anywhere else, copy the script and
+`export CC=/path/to/zigcc`.
 
 ## Contributing
 

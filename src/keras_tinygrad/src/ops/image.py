@@ -22,8 +22,11 @@ import numpy as np
 from tinygrad import Tensor
 from tinygrad import dtypes as tg_dtypes
 
-from keras.src import backend
+from keras.src.backend import config
+from keras.src.backend.common import is_float_dtype
+from keras.src.backend.common import result_type
 from keras.src.random.seed_generator import draw_seed
+from keras_tinygrad.src.ops.core import KERAS_GE_316
 from keras_tinygrad.src.ops.core import MissingOpError
 from keras_tinygrad.src.ops.core import convert_to_numpy
 from keras_tinygrad.src.ops.core import convert_to_tensor
@@ -72,7 +75,7 @@ def _keras_dtype(x):
 
 
 def _is_float_tensor(x):
-    return backend.is_float_dtype(_keras_dtype(x))
+    return is_float_dtype(_keras_dtype(x))
 
 
 def _split_channels(images, channels_axis):
@@ -88,7 +91,7 @@ def _split_channels(images, channels_axis):
 
 def rgb_to_grayscale(images, data_format=None):
     images = convert_to_tensor(images)
-    data_format = backend.standardize_data_format(data_format)
+    data_format = config.standardize_data_format(data_format)
     channels_axis = -1 if data_format == "channels_last" else -3
     if len(images.shape) not in (3, 4):
         raise ValueError(
@@ -104,7 +107,7 @@ def rgb_to_grayscale(images, data_format=None):
     if images.shape[channels_axis] == 1:
         return images
     original_dtype = _keras_dtype(images)
-    compute_dtype = backend.result_type(original_dtype, float)
+    compute_dtype = result_type(original_dtype, float)
     images = images.cast(to_tinygrad_dtype(compute_dtype))
 
     # Ref: tf.image.rgb_to_grayscale. Constant weight table.
@@ -125,7 +128,7 @@ def rgb_to_hsv(images, data_format=None):
     # Ref: dm_pix (mirrors the numpy backend)
     images = convert_to_tensor(images)
     dtype = _keras_dtype(images)
-    data_format = backend.standardize_data_format(data_format)
+    data_format = config.standardize_data_format(data_format)
     channels_axis = -1 if data_format == "channels_last" else -3
     if len(images.shape) not in (3, 4):
         raise ValueError(
@@ -133,7 +136,7 @@ def rgb_to_hsv(images, data_format=None):
             "or rank 4 (batch of images). Received input with shape: "
             f"images.shape={images.shape}"
         )
-    if not backend.is_float_dtype(dtype):
+    if not is_float_dtype(dtype):
         raise ValueError(
             "Invalid images dtype: expected float dtype. "
             f"Received: images.dtype={dtype}"
@@ -173,7 +176,7 @@ def hsv_to_rgb(images, data_format=None):
     # Ref: dm_pix (mirrors the numpy backend)
     images = convert_to_tensor(images)
     dtype = _keras_dtype(images)
-    data_format = backend.standardize_data_format(data_format)
+    data_format = config.standardize_data_format(data_format)
     channels_axis = -1 if data_format == "channels_last" else -3
     if len(images.shape) not in (3, 4):
         raise ValueError(
@@ -181,7 +184,7 @@ def hsv_to_rgb(images, data_format=None):
             "or rank 4 (batch of images). Received input with shape: "
             f"images.shape={images.shape}"
         )
-    if not backend.is_float_dtype(dtype):
+    if not is_float_dtype(dtype):
         raise ValueError(
             "Invalid images dtype: expected float dtype. "
             f"Received: images.dtype={dtype}"
@@ -219,7 +222,7 @@ def resize(
     fill_value=0.0,
     data_format=None,
 ):
-    data_format = backend.standardize_data_format(data_format)
+    data_format = config.standardize_data_format(data_format)
     if interpolation not in RESIZE_INTERPOLATIONS:
         raise ValueError(
             "Invalid value for argument `interpolation`. Expected of one "
@@ -535,7 +538,7 @@ def affine_transform(
     fill_value=0,
     data_format=None,
 ):
-    data_format = backend.standardize_data_format(data_format)
+    data_format = config.standardize_data_format(data_format)
     if interpolation not in AFFINE_TRANSFORM_INTERPOLATIONS.keys():
         raise ValueError(
             "Invalid value for argument `interpolation`. Expected of one "
@@ -563,9 +566,14 @@ def affine_transform(
             "or rank 2 (batch of transforms). Received input with shape: "
             f"transform.shape={transform.shape}"
         )
+    if transform.shape[-1] != 8:
+        raise ValueError(
+            "Invalid transform shape: expected the last dimension to be 8. "
+            f"Received: transform.shape={transform.shape}"
+        )
 
     input_dtype = _keras_dtype(images)
-    compute_dtype = backend.result_type(input_dtype, "float32")
+    compute_dtype = result_type(input_dtype, "float32")
     tg_compute = to_tinygrad_dtype(compute_dtype)
     images = images.cast(tg_compute)
     transform = transform.cast(tg_compute)
@@ -583,6 +591,10 @@ def affine_transform(
 
     batch_size = images.shape[0]
     h, w, c = images.shape[1:]
+    if transform.shape[0] == 1 and batch_size != 1:
+        # One transform for the whole batch (the reference's einsum
+        # broadcasts it).
+        transform = transform.expand(batch_size, 8)
 
     # Constant coordinate grid (host-built, structural: pure function of
     # the static spatial shape).
@@ -849,12 +861,12 @@ def compute_homography_matrix(start_points, end_points):
     # table. np.linalg.solve raises loudly on singular systems.
     start_points = convert_to_tensor(start_points)
     end_points = convert_to_tensor(end_points)
-    dtype = backend.result_type(
+    dtype = result_type(
         _keras_dtype(start_points), _keras_dtype(end_points), float
     )
     # Like the numpy backend: solve in >=float32 so low-precision points do
     # not create an ill-conditioned (or singular) homography.
-    compute_dtype = backend.result_type(dtype, "float32")
+    compute_dtype = result_type(dtype, "float32")
     np_dtype = np.dtype(compute_dtype)
     start_np = _host_array(start_points).astype(np_dtype)
     end_np = _host_array(end_points).astype(np_dtype)
@@ -870,7 +882,7 @@ def perspective_transform(
     fill_value=0,
     data_format=None,
 ):
-    data_format = backend.standardize_data_format(data_format)
+    data_format = config.standardize_data_format(data_format)
     start_points = convert_to_tensor(start_points)
     end_points = convert_to_tensor(end_points)
 
@@ -905,7 +917,7 @@ def perspective_transform(
 
     images = convert_to_tensor(images)
     input_dtype = _keras_dtype(images)
-    compute_dtype = backend.result_type(input_dtype, "float32")
+    compute_dtype = result_type(input_dtype, "float32")
     tg_compute = to_tinygrad_dtype(compute_dtype)
     images = images.cast(tg_compute)
 
@@ -940,7 +952,7 @@ def perspective_transform(
         indexing="xy",
     )
     order = AFFINE_TRANSFORM_INTERPOLATIONS[interpolation]
-    input_is_int = not backend.is_float_dtype(input_dtype)
+    input_is_int = not is_float_dtype(input_dtype)
 
     batch_results = []
     for i in range(batch_size):
@@ -985,21 +997,32 @@ def _gaussian_kernel_np(kernel_size, sigma, input_dtype, compute_dtype):
         kernel1d = np.exp(-0.5 * (x / np_compute.type(float(s))) ** 2)
         return kernel1d / np.sum(kernel1d)
 
-    kernel2d = np.outer(
-        _kernel1d(kernel_size[1], sigma[1]),
-        _kernel1d(kernel_size[0], sigma[0]),
-    )
+    if KERAS_GE_316:
+        # keras 3.16: `kernel_size` and `sigma` are (height, width).
+        kernel2d = np.outer(
+            _kernel1d(kernel_size[0], sigma[0]),
+            _kernel1d(kernel_size[1], sigma[1]),
+        )
+    else:
+        # keras 3.15: the first entry runs along the width.
+        kernel2d = np.outer(
+            _kernel1d(kernel_size[1], sigma[1]),
+            _kernel1d(kernel_size[0], sigma[0]),
+        )
     return kernel2d.astype(np.dtype(input_dtype)).astype(np_compute)
 
 
 def gaussian_blur(
     images, kernel_size=(3, 3), sigma=(1.0, 1.0), data_format=None
 ):
-    # NOTE: like the numpy reference, data_format is compared raw
-    # (None => channels_last), not standardized.
+    # The numpy reference is followed per keras line: 3.15 compares
+    # data_format raw (None => channels_last), 3.16 standardizes it (None =>
+    # `keras.config.image_data_format()`).
+    if KERAS_GE_316:
+        data_format = config.standardize_data_format(data_format)
     images = convert_to_tensor(images)
     input_dtype = _keras_dtype(images)
-    compute_dtype = backend.result_type(input_dtype, "float32")
+    compute_dtype = result_type(input_dtype, "float32")
     tg_compute = to_tinygrad_dtype(compute_dtype)
 
     if len(images.shape) not in (3, 4):
@@ -1062,7 +1085,7 @@ def elastic_transform(
     seed=None,
     data_format=None,
 ):
-    data_format = backend.standardize_data_format(data_format)
+    data_format = config.standardize_data_format(data_format)
     if interpolation not in AFFINE_TRANSFORM_INTERPOLATIONS.keys():
         raise ValueError(
             "Invalid value for argument `interpolation`. Expected of one "
@@ -1087,7 +1110,7 @@ def elastic_transform(
     # Displacement-field dtype: the reference works in the input dtype; we
     # quantize to it, then compute in >=float32 (sub-tolerance deviation
     # for low-precision floats, bit-identical for float32).
-    np_host = np.dtype(backend.result_type(input_dtype, "float32"))
+    np_host = np.dtype(result_type(input_dtype, "float32"))
 
     # alpha/sigma and the drawn noise are coordinate-side constants (no
     # image gradient; numpy reference behaves identically).
@@ -1199,7 +1222,7 @@ def sobel_edges(images, data_format=None):
         images = images.permute(0, 2, 3, 1)
 
     input_dtype = _keras_dtype(images)
-    compute_dtype = backend.result_type(input_dtype, "float32")
+    compute_dtype = result_type(input_dtype, "float32")
     tg_compute = to_tinygrad_dtype(compute_dtype)
     num_channels = images.shape[-1]
 

@@ -1,0 +1,41 @@
+#!/bin/sh
+# clang stand-in for tinygrad's CPU device on a machine without clang.
+#
+# tinygrad's CPU device renders C and shells out to `clang` ($CC) with
+# clang-only flags (`--target=<arch>-none-unknown-elf`, `-ffreestanding`,
+# `-nostdlib`); a system gcc cannot take its place. `zig cc` IS a clang, and
+# the `ziglang` wheel ships it as a plain PyPI package: no root, no system
+# package. This shim is the whole adapter:
+#   - the target triple is respelled the way zig wants it,
+#   - `-g0`: tinygrad's ELF loader only handles text relocations, and debug
+#     sections bring others.
+#
+# zig lives in <repo>/.zig (gitignored), a venv holding nothing but the
+# wheel. `scripts/zigcc --install` creates it (idempotent; the Makefile and
+# scripts/referee.sh call it when no clang is on PATH). Verified on x86_64
+# with ziglang 0.16 and 0.17.
+set -e
+here=$(cd "$(dirname "$0")/.." && pwd)
+py=$here/.zig/bin/python
+
+if [ "${1:-}" = "--install" ]; then
+  [ -x "$py" ] && "$py" -c "import ziglang" 2>/dev/null && exit 0
+  echo "zigcc: installing the ziglang wheel into $here/.zig" >&2
+  uv venv --quiet --allow-existing "$here/.zig" >&2
+  uv pip install --quiet --python "$py" ziglang >&2
+  exit 0
+fi
+
+[ -x "$py" ] || {
+  echo "zigcc: zig is not installed; run \`scripts/zigcc --install\` (or put a clang on PATH)" >&2
+  exit 127
+}
+
+for arg do
+  shift
+  case $arg in
+    --target=*-none-unknown-elf) arg=${arg%-none-unknown-elf}-linux-musl ;;
+  esac
+  set -- "$@" "$arg"
+done
+exec "$py" -m ziglang cc -g0 "$@"

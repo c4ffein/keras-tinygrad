@@ -9,7 +9,9 @@ everything here is differentiable. Missing ops raise via module
 from tinygrad import Tensor
 from tinygrad import dtypes
 
-from keras.src import backend
+from keras.src.backend import config
+from keras.src.backend.common import standardize_dtype
+from keras.src.backend.common.backend_utils import canonicalize_axis
 from keras.src.backend.common.backend_utils import (
     compute_adaptive_pooling_window_sizes,
 )
@@ -26,7 +28,7 @@ from keras_tinygrad.src.ops.core import to_tinygrad_dtype
 def _f(x):
     x = convert_to_tensor(x)
     if "float" not in to_keras_dtype(x.dtype):
-        x = x.cast(to_tinygrad_dtype(backend.floatx()))
+        x = x.cast(to_tinygrad_dtype(config.floatx()))
     return x
 
 
@@ -105,6 +107,7 @@ def celu(x, alpha=1.0):
 
 def glu(x, axis=-1):
     x = _f(x)
+    canonicalize_axis(axis, x.ndim)  # ValueError on an axis out of bounds
     if x.shape[axis] % 2 != 0:
         raise ValueError(
             "axis size must be divisible by 2. "
@@ -140,14 +143,19 @@ def squareplus(x, b=4):
     return (x + (x * x + b).sqrt()) / 2
 
 
+# Both piecewise activations below compare with the STRICT operators only.
+# tinygrad spells `a <= b` as `not (a > b)`, True for a NaN, so `x <= -1`
+# sent a NaN input to the constant 0.0 branch (numpy: NaN). The pieces are
+# continuous at -1 and 1, so the strict form has the same values there and a
+# NaN falls through to the last branch, an expression in x.
 def sparse_plus(x):
     x = _f(x)
-    return (x <= -1).where(0.0, (x < 1).where(0.25 * (x + 1) * (x + 1), x))
+    return (x < -1).where(0.0, (x < 1).where(0.25 * (x + 1) * (x + 1), x))
 
 
 def sparse_sigmoid(x):
     x = _f(x)
-    return (x <= -1).where(0.0, (x >= 1).where(1.0, 0.5 * (x + 1)))
+    return (x < -1).where(0.0, (x > 1).where(1.0, 0.5 * (x + 1)))
 
 
 def threshold(x, threshold, default_value):
@@ -169,8 +177,14 @@ def sparsemax(x, axis=-1):
     )
     support = logits_sorted - (logits_cumsum - 1) / r > 0
     k = support.sum(axis=axis, keepdim=True).cast(logits.dtype)
-    logits_cumsum_safe = support.where(logits_cumsum, 0.0)
-    tau = (logits_cumsum_safe.sum(axis=axis, keepdim=True) - 1) / k
+    # The threshold is the mean excess of the SUPPORTED logits. Through
+    # keras 3.15 the numpy reference summed the supported entries of the
+    # cumulative sum instead, the same number only while one coordinate is
+    # in the support; this port mirrored it (sparsemax([0, .5, 1]) came
+    # back [0, 0, .25], not a point of the simplex). Fixed in keras 3.16,
+    # and here for both lines.
+    logits_sorted_safe = support.where(logits_sorted, 0.0)
+    tau = (logits_sorted_safe.sum(axis=axis, keepdim=True) - 1) / k
     return (logits - tau).maximum(0.0)
 
 
@@ -189,8 +203,8 @@ def one_hot(x, num_classes, axis=-1, dtype=None, sparse=False):
         )
     x = convert_to_tensor(x, "int32")
     out = x.one_hot(num_classes)
-    dtype = dtype or backend.floatx()
-    out = out.cast(to_tinygrad_dtype(backend.standardize_dtype(dtype)))
+    dtype = dtype or config.floatx()
+    out = out.cast(to_tinygrad_dtype(standardize_dtype(dtype)))
     if axis != -1 and axis != out.ndim - 1:
         order = list(range(out.ndim - 1))
         order.insert(axis % out.ndim, out.ndim - 1)
@@ -237,7 +251,7 @@ def categorical_crossentropy(target, output, from_logits=False, axis=-1):
     else:
         output = output / output.sum(axis=axis, keepdim=True)
         output = output.clip(
-            backend.epsilon(), 1.0 - backend.epsilon()
+            config.epsilon(), 1.0 - config.epsilon()
         )
         log_prob = output.log()
     return -(target * log_prob).sum(axis=axis)
@@ -266,7 +280,7 @@ def sparse_categorical_crossentropy(target, output, from_logits=False, axis=-1):
     else:
         output = output / output.sum(axis=axis, keepdim=True)
         output = output.clip(
-            backend.epsilon(), 1.0 - backend.epsilon()
+            config.epsilon(), 1.0 - config.epsilon()
         )
         log_prob = output.log()
     target_oh = one_hot(target, output.shape[axis], axis=axis)
@@ -274,8 +288,13 @@ def sparse_categorical_crossentropy(target, output, from_logits=False, axis=-1):
 
 
 def binary_crossentropy(target, output, from_logits=False):
-    target = _f(target)
+    # The result has the dtype of `output` (floatx if that is not a float):
+    # the target is cast to it, whatever it came in as. keras 3.16's rule;
+    # 3.15's numpy reference left the dtype to numpy's promotion of the
+    # pair, which this port never followed either (int targets gave
+    # float32 against a float16 output).
     output = _f(output)
+    target = convert_to_tensor(target).cast(output.dtype)
 
     if tuple(target.shape) != tuple(output.shape):
         raise ValueError(
@@ -287,7 +306,7 @@ def binary_crossentropy(target, output, from_logits=False):
     if from_logits:
         output = output.sigmoid()
 
-    output = output.clip(backend.epsilon(), 1.0 - backend.epsilon())
+    output = output.clip(config.epsilon(), 1.0 - config.epsilon())
     bce = target * output.log()
     bce = bce + (1.0 - target) * (1.0 - output).log()
     return -bce
@@ -302,7 +321,7 @@ def moments(x, axes, keepdims=False, synchronized=False):
     axes = tuple(axes) if isinstance(axes, list) else axes
 
     need_cast = False
-    ori_dtype = backend.standardize_dtype(to_keras_dtype(x.dtype))
+    ori_dtype = standardize_dtype(to_keras_dtype(x.dtype))
     if ori_dtype == "float16":
         need_cast = True
         x = x.cast(to_tinygrad_dtype("float32"))
@@ -310,8 +329,12 @@ def moments(x, axes, keepdims=False, synchronized=False):
         x = _f(x)
 
     mean = x.mean(axis=axes, keepdim=True)
-    # Var = E[x^2] - E[x]^2 (matches the numpy backend's formulation).
-    variance = (x * x).mean(axis=axes, keepdim=True) - mean * mean
+    # Var = E[(x - mean)^2], np.var's formulation (the keras 3.16
+    # reference). E[x^2] - E[x]^2, what 3.15's reference and this port
+    # computed, cancels catastrophically when the mean is large next to
+    # the spread: [10000 .. 10003] in float32 gave a variance of 0, not 1.25.
+    centered = x - mean
+    variance = (centered * centered).mean(axis=axes, keepdim=True)
 
     if not keepdims:
         shape = [
@@ -355,7 +378,7 @@ def batch_normalization(
 
 def _nchw(x, data_format):
     # Keras is channels_last by default; tinygrad convs/pools are NCHW.
-    if backend.standardize_data_format(data_format) == "channels_last":
+    if config.standardize_data_format(data_format) == "channels_last":
         order = [0, x.ndim - 1] + list(range(1, x.ndim - 1))
         return x.permute(order), True
     return x, False
@@ -663,6 +686,27 @@ def dot_product_attention(
     key = key.cast(compute_tg)
     value = value.cast(compute_tg)
 
+    # Grouped-query attention: fewer key/value heads than query heads, each
+    # shared by a group of query heads (what the tensorflow and torch
+    # backends do; keras skips its test on the numpy backend, which cannot).
+    q_heads, kv_heads = query.shape[2], key.shape[2]
+    if q_heads > kv_heads > 1:
+        if q_heads % kv_heads:
+            raise ValueError(
+                "The number of query heads must be a multiple of the number "
+                f"of key/value heads. Received: query.shape={query.shape}, "
+                f"key.shape={key.shape}"
+            )
+        groups = q_heads // kv_heads
+
+        def _repeat_heads(t):
+            b, s, n, h = t.shape
+            return t.unsqueeze(3).expand(b, s, n, groups, h).reshape(
+                b, s, n * groups, h
+            )
+
+        key, value = _repeat_heads(key), _repeat_heads(value)
+
     _, _, _, H = key.shape
     scale = (1.0 / (float(H) ** 0.5)) if scale is None else scale
 
@@ -890,12 +934,12 @@ def _adaptive_pool(inputs, output_size, mode, data_format):
 
 
 def adaptive_average_pool(inputs, output_size, data_format=None):
-    data_format = backend.standardize_data_format(data_format)
+    data_format = config.standardize_data_format(data_format)
     return _adaptive_pool(inputs, output_size, "average", data_format)
 
 
 def adaptive_max_pool(inputs, output_size, data_format=None):
-    data_format = backend.standardize_data_format(data_format)
+    data_format = config.standardize_data_format(data_format)
     return _adaptive_pool(inputs, output_size, "max", data_format)
 
 

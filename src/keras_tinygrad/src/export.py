@@ -13,10 +13,10 @@ class TinygradExportArchive:
 # `ExportArchive`: the older plugin-PoC name.
 ExportArchive = TinygradExportArchive
 
-# keras' pluggable_backend branch reads `SavedModelExportArchive` from
+# keras >= 3.16 reads `SavedModelExportArchive` from
 # `keras_<name>.src.export` when the module exists and uses it AS the
 # archive class (keras 3.15.x instead subclasses the backend class above).
-# Its base only exists on the branch; both backend hooks raise a loud
+# Its base only exists there; both backend hooks raise a loud
 # NotImplementedError there, like TinygradExportArchive does.
 try:
     from keras.src.export.saved_model_export_archive import (

@@ -1,5 +1,5 @@
 # The referee in CI: Keras' own layers tree against this package, on the
-# pinned keras tag, compared to scripts/referee-baseline.txt. Weekly + on
+# pinned keras tag, compared to scripts/referee-baseline-<minor>.txt. Weekly + on
 # demand. ~30-40 min. Red means the FAILED set moved in either direction.
 name: referee
 on:
@@ -16,6 +16,15 @@ jobs:
   referee:
     runs-on: ubuntu-latest
     timeout-minutes: 120
+    # Both supported keras lines, each against its own baseline
+    # (scripts/referee-baseline-<minor>.txt). Named explicitly: without
+    # KERAS_VERSION the script takes whatever keras the resolver picks.
+    strategy:
+      fail-fast: false
+      matrix:
+        keras: ["3.15.1", "3.16.0"]
+    env:
+      KERAS_VERSION: ${{ matrix.keras }}
     steps:
       - uses: actions/checkout@v7
       - uses: astral-sh/setup-uv@v10.0.1
@@ -27,7 +36,7 @@ jobs:
         if: always()
         run: |
           {
-            echo '### referee'
+            echo "### referee (keras $KERAS_VERSION)"
             echo '```'
             grep -E "^referee:" .referee/last-run.log 2>/dev/null || true
             grep -E "^=+ .*(passed|failed)" .referee/last-run.log | tail -1

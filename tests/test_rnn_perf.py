@@ -79,10 +79,21 @@ def test_lstm_eager_train_step_is_bounded():
     (~4x the measurement), not a benchmark. (An earlier 59-kernel / 0.6 s
     reading was the trainer's old order: gradients zeroed upstream of the
     cuts, so the backward graph was empty — never trust a fast RNN step
-    without the gradient receipt below.)"""
+    without the gradient receipt below.)
+
+    2026-12-14: 105 kernels and 1.7 s (0.14.0; 105 and 0.4 s on tinygrad
+    master 840de9f) since the trainer realizes the loss and every gradient
+    in ONE schedule. Before, each variable assign in `optimizer.apply`
+    realized alone and re-executed the backward stretch it shared with the
+    others: the 297 above, and 761 on master, which recomputes a shared
+    `.contiguous()` node per consumer. The kernel bound is ~2x the
+    measurement and sits BELOW the old 297 on purpose: it is the receipt
+    for that line in `train_step`."""
     r = _run(_LSTM_STEPS, {"KERAS_TINYGRAD_TRAINER_JIT": "0"})
     steady = r["times"][2:]
-    assert max(r["kernels"][2:]) < 400, f"kernels per eager step: {r['kernels']} (uncut?), times {r['times']}"
+    assert max(r["kernels"][2:]) < 200, (
+        f"kernels per eager step: {r['kernels']} (uncut, or gradients realized one by one?), times {r['times']}"
+    )
     assert max(steady) < 25.0, f"eager LSTM step too slow: {r['times']}"
     assert all(math.isfinite(v) for v in r["losses"]), r["losses"]
 

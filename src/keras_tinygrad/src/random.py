@@ -31,6 +31,12 @@ from keras.src.random.seed_generator import draw_seed
 from keras.src.random.seed_generator import make_default_seed
 
 
+def seed_dtype():
+    # keras >= 3.16 asks the random module (`backend.random.seed_dtype()`);
+    # 3.15.x asks `backend.random_seed_dtype()`, in ops/core.py.
+    return "uint32"
+
+
 def _rng(seed):
     seed = draw_seed(seed)
     if isinstance(seed, Tensor):

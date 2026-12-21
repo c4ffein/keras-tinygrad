@@ -14,6 +14,16 @@ train-step path (the JIT refuses host reads loudly at capture, then falls
 back to eager). Fix: `core.host_read` — read, then restore every other
 tensor's graph (docstring there).
 
+Scope since 2026-12-14: the restore applies under the trainer's tape
+(`core.custom_gradient_tape`, i.e. the forward of a train step — where the
+audit's exposure was). Outside it `host_read` is a plain read: the restore
+drops what the read computed, so every read re-executed its whole upstream,
+and an eager pipeline that reads repeatedly while its graph grows went
+quadratic (keras' `Equalization`: 27 reads per call; its own
+`RandAugmentTest::test_random_augment_randomness` hit the referee's 900 s
+timeout). The probes below therefore open the tape around the forward, the
+way `train_step` does, and the last test pins the cost outside it.
+
 Sites, with their verdicts (each is exercised below through a graph that
 shares a `.contiguous()` node with the loss — `numpy.log1p`'s):
 
@@ -63,10 +73,11 @@ def _run(code):
 
 
 def test_host_reads_keep_the_gradient_of_a_shared_graph():
-    """For every site: build `h = log1p(x)` (a `.contiguous()` node shared
-    by the loss and by the value the site reads), call the site with an
-    argument derived from `h`, THEN differentiate the loss — the gradient
-    must match the analytic 1/(1+x) * w, not zeros. The `control` entry
+    """For every site, under the trainer's tape: build `h = log1p(x)` (a
+    `.contiguous()` node shared by the loss and by the value the site
+    reads), call the site with an argument derived from `h`, THEN (tape
+    closed, like `train_step`) differentiate the loss — the gradient must
+    match the analytic 1/(1+x) * w, not zeros. The `control` entry
     is the same check with no read at all (the loss graph itself is sane),
     and `mechanism` shows the raw tinygrad read still zeroes the gradient
     (if that ever stops failing, `host_read` can go)."""
@@ -110,8 +121,9 @@ sites = {
 }
 results = {}
 for name, site in sites.items():
-    x = Tensor(x0); h = knp.log1p(x); loss = (h * Tensor(w0)).sum()
-    site(x, h)
+    with core.custom_gradient_tape():
+        x = Tensor(x0); h = knp.log1p(x); loss = (h * Tensor(w0)).sum()
+        site(x, h)
     (g,) = loss.gradient(x)
     results[name] = bool(np.allclose(g.numpy(), expect, rtol=1e-3, atol=1e-4))
 print(json.dumps(results))
@@ -125,9 +137,10 @@ print(json.dumps(results))
 
 def test_host_read_values_and_graph_are_unchanged():
     """`host_read` returns the value the plain read would (dtypes incl.
-    bool / int / bfloat16, 0-d and n-d), restores the read tensor's own
-    graph as well (a second read recomputes the same value), and leaves
-    already-realized tensors' buffers alone (no gratuitous recompute)."""
+    bool / int / bfloat16, 0-d and n-d) inside the tape and outside it;
+    under the tape it restores the read tensor's own graph as well (a
+    second read recomputes the same value) and leaves already-realized
+    tensors' buffers alone (no gratuitous recompute)."""
     out = _run("""
 import json
 import keras_tinygrad, keras
@@ -141,17 +154,25 @@ r["float_nd"] = core.host_read(x * 2).tolist() == [[3.0, -4.0], [0.0, 8.0]]
 r["bool_0d"] = core.host_read((x.sum() > 0)).item() is True
 r["int_1d"] = core.host_read(x.cast("int32").sum(axis=1)).tolist() == [-1, 4]
 r["bf16"] = abs(float(core.host_read(x.cast("bfloat16").sum())) - 3.5) < 1e-2
+with core.custom_gradient_tape():
+    r["float_nd_tape"] = core.host_read(x * 2).tolist() == [[3.0, -4.0], [0.0, 8.0]]
+    r["bool_0d_tape"] = core.host_read((x.sum() > 0)).item() is True
+    r["bf16_tape"] = abs(float(core.host_read(x.cast("bfloat16").sum())) - 3.5) < 1e-2
+    h = (x + 1).contiguous() * 3
+    u = h.uop
+    core.host_read(h)
+    r["graph_restored"] = h.uop is u
+    r["reread_same"] = core.host_read(h).tolist() == core.host_read(h).tolist() == [[7.5, -3.0], [3.0, 15.0]]
+    buf = (x + 1).realize()
+    k0 = GlobalCounters.kernel_count
+    core.host_read(buf)
+    r["realized_stays_realized"] = buf.uop.has_buffer_identity()
+    core.host_read(buf)
+    r["no_recompute_of_realized"] = GlobalCounters.kernel_count == k0
 h = (x + 1).contiguous() * 3
-u = h.uop
-core.host_read(h)
-r["graph_restored"] = h.uop is u
-r["reread_same"] = core.host_read(h).tolist() == core.host_read(h).tolist() == [[7.5, -3.0], [3.0, 15.0]]
-buf = (x + 1).realize()
-k0 = GlobalCounters.kernel_count
-core.host_read(buf)
-r["realized_stays_realized"] = buf.uop.has_buffer_identity()
-core.host_read(buf)
-r["no_recompute_of_realized"] = GlobalCounters.kernel_count == k0
+r["reread_same_outside_tape"] = (
+    core.host_read(h).tolist() == core.host_read(h).tolist() == [[7.5, -3.0], [3.0, 15.0]]
+)
 print(json.dumps(r))
 """)
     results = json.loads(out)
@@ -203,3 +224,39 @@ print(json.dumps(r))
     results = json.loads(out)
     bad = sorted(k for k, ok in results.items() if not ok)
     assert not bad, f"host-read layer diverged from the read-free layer: {bad}"
+
+
+def test_eager_reads_outside_a_train_step_do_not_re_execute_their_upstream():
+    """The cost side, found 2026-12-14 by the referee: with the restore
+    applied to ALL eager use, three chained `Equalization` layers (27 host
+    reads each, `bincount` + `nonzero`, on a graph that grows between them)
+    ran 4276 kernels on tinygrad 0.14.0 — every read re-executed everything
+    upstream of it — against 621 with a plain read; one layer alone is 156
+    either way, so the growth per layer is the signal. Bound: ~2x the
+    measurement, far below the quadratic figure. (tinygrad master 840de9f
+    re-executes on its own account, 1751 here; a bound for it belongs with
+    the pin that adopts those semantics.) The values are checked against
+    the same pipeline with every layer output read back, i.e. no laziness
+    to share at all."""
+    out = _run("""
+import json
+import keras_tinygrad, keras
+import numpy as np
+from keras import ops
+from tinygrad.helpers import GlobalCounters
+x0 = (np.random.default_rng(0).random((2, 8, 8, 3)) * 255).astype("float32")
+def run(n, eager):
+    h = ops.convert_to_tensor(x0)
+    GlobalCounters.reset()
+    for _ in range(n):
+        h = keras.layers.Equalization(value_range=(0, 255))(h)
+        if eager:
+            h = ops.convert_to_tensor(ops.convert_to_numpy(h))
+    return ops.convert_to_numpy(h), GlobalCounters.kernel_count
+lazy, kernels = run(3, eager=False)
+ref, _ = run(3, eager=True)
+print(json.dumps({"kernels": kernels, "max_abs_diff": float(np.abs(lazy - ref).max())}))
+""")
+    r = json.loads(out)
+    assert r["max_abs_diff"] == 0.0, r
+    assert r["kernels"] < 1300, f"three chained Equalization layers ran {r['kernels']} kernels (621 measured)"
